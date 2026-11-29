@@ -2,6 +2,7 @@
 """Token Annihilation Dashboard: transparent Ollama token-counting proxy + tiny dashboard. Stdlib only."""
 import glob, http.client, http.server, json, math, os, re, sqlite3, struct, subprocess, sys, threading, time, html
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
@@ -449,8 +450,8 @@ def _collect_live():
             if pid and not str(pid).isdigit():
                 pid = None
         hook = logs / (job + ".hook-status")
-        if hook.is_file() and (not pid or not _pid_alive(pid)):
-            continue
+        if (pid and not _pid_alive(pid)) or (hook.is_file() and not pid):
+            continue  # dead PID = not running, with or without a .hook-status (Neon M1)
         add(job, started=_parse_iso_ts(o.get("started")), model=o.get("model"), src="queue")
 
     running, queued = [], []
@@ -1251,6 +1252,41 @@ def _opencode_model_label(raw):
         pass
     return str(raw)[:48]
 
+_cloud_snap_last_grok = {"updated": None}
+
+
+def _cloud_snapshot_loop(interval=120):
+    """Background: append a cloud snapshot only when cloud_grok.json shows a new refresh
+    (the Grok segments only use distinct grok.updated points), or hourly as a heartbeat."""
+    import fcntl
+    try:
+        with open(CLOUD_SNAP_JSONL, "rb") as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 65536))
+            tail = f.read().decode("utf-8", "replace").strip().splitlines()
+        if tail:
+            _cloud_snap_last_grok["updated"] = ((json.loads(tail[-1]).get("grok") or {}).get("updated"))
+    except Exception:
+        pass
+    last_write = time.time()
+    while True:
+        try:
+            with open(GROK_CLOUD_JSON) as f:
+                upd = (json.load(f) or {}).get("updated")
+        except Exception:
+            upd = None
+        if (upd and upd != _cloud_snap_last_grok["updated"]) or (time.time() - last_write) > 3600:
+            try:
+                os.makedirs(CLOUD_DIR, exist_ok=True)
+                with open(CLOUD_SNAP_JSONL + ".lock", "a") as lk:
+                    fcntl.flock(lk, fcntl.LOCK_EX)
+                    _cloud_snapshot_log()
+                _cloud_snap_last_grok["updated"] = upd
+                last_write = time.time()
+            except Exception:
+                pass
+        time.sleep(interval)
+
+
 def _cloud_snapshot_log():
     try:
         os.makedirs(CLOUD_DIR, exist_ok=True)
@@ -1343,7 +1379,7 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
         con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
         try:
             # Per-response attribution: the model that actually served each assistant message.
-            q = ("SELECT json_extract(data,'$.model'),"
+            q = ("SELECT session_id,json_extract(data,'$.model'),"
                  "COALESCE(json_extract(data,'$.tokens.input'),0),"
                  "COALESCE(json_extract(data,'$.tokens.output'),0),"
                  "COALESCE(json_extract(data,'$.tokens.reasoning'),0),"
@@ -1357,15 +1393,23 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
     except Exception as e:
         empty["note"] = "db error: %s" % e
         return empty
-    tin = tout = treas = n = 0
+    tin = tout = treas = msgs = 0
+    sessions = set()
+    other_tot = 0
     cost = 0.0
     by_model = {}
-    for raw, a, b, c, cst in rows:
+    buckets = (bucket,) if isinstance(bucket, str) else tuple(bucket)
+    for sid, raw, a, b, c, cst in rows:
         mid, pid = _opencode_model_parts(raw)
-        if _opencode_bucket(mid, pid) != bucket:
+        bk = _opencode_bucket(mid, pid)
+        if bk not in buckets:
             continue
         a, b, c = int(a or 0), int(b or 0), int(c or 0)
-        tin += a; tout += b; treas += c; n += 1
+        tin += a; tout += b; treas += c; msgs += 1
+        if bk != "deepseek":
+            other_tot += a + b + c
+        if sid:
+            sessions.add(sid)
         try:
             cost += float(cst or 0)
         except Exception:
@@ -1374,14 +1418,18 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
     top = max(by_model.items(), key=lambda kv: kv[1])[0] if by_model else "—"
     return {
         "ok": True, "tin": tin, "tout": tout, "treas": treas,
-        "tot": tin + tout + treas, "n": n, "cost": cost,
+        "tot": tin + tout + treas, "n": len(sessions), "msgs": msgs, "other_tot": other_tot, "cost": cost,
         "top_model": top, "note": "", "range_key": key,
     }
 
 
+OPENCODE_CLOUD_BUCKETS = ("deepseek", "opencode-other")
+
+
 def _deepseek_via_opencode_provider(range_key="all"):
     """Cloud card: DeepSeek traffic routed through OpenCode (from local session DB)."""
-    agg = _opencode_agg(range_key, bucket="deepseek")
+    # DeepSeek plus the other OpenCode cloud models (free tiers) so every OpenCode cloud token counts (Neon H6).
+    agg = _opencode_agg(range_key, bucket=OPENCODE_CLOUD_BUCKETS)
     if not agg["ok"] and "missing" in (agg.get("note") or ""):
         return {
             "id": "deepseek-opencode", "title": "DeepSeek (via OpenCode)",
@@ -1431,8 +1479,10 @@ def _deepseek_via_opencode_provider(range_key="all"):
             {"label": "In", "value": agg["tin"]},
             {"label": "Out", "value": agg["tout"]},
         ],
-        "note": "%s · reasoning %s · %s" % (
-            "{:,}".format(n) + " sessions", "{:,}".format(agg["treas"]), spend_note),
+        "note": "%s · reasoning %s%s · %s" % (
+            "{:,}".format(n) + " sessions", "{:,}".format(agg["treas"]),
+            (" · incl. %s tok from other OpenCode free models" % "{:,}".format(agg.get("other_tot") or 0)) if agg.get("other_tot") else "",
+            spend_note),
         "range_real": True, "range_key": key, "top_model": agg["top_model"],
     }
 
@@ -1443,8 +1493,8 @@ def _opencode_provider(range_key="all"):
 
 
 def load_cloud_providers(range_key="all"):
-    """Data-driven provider list for the CLOUD USAGE panel. Add entries to extend."""
-    _cloud_snapshot_log()
+    """Data-driven provider list for the CLOUD USAGE panel. Add entries to extend.
+    Snapshots are written by _cloud_snapshot_loop() in the background, never on GET (Neon H4)."""
     providers = []
     range_key = (range_key or "all").lower()
     range_key = RANGE_ALIASES.get(range_key, range_key)
@@ -1495,7 +1545,6 @@ def load_cloud_providers(range_key="all"):
         weekly_pct = 0.0
         target = None
         weekly_reset = "window reset " + _fmt_reset(_w_rs) + " · no cloud use since"
-    today_tok, week_tok, _codex_all = _codex_session_token_totals()
     meters = []
     if primary_pct is not None:
         meters.append({
@@ -1512,14 +1561,7 @@ def load_cloud_providers(range_key="all"):
             "pct": weekly_pct,
             "detail": detail,
         })
-    stats = []
-    if range_key == "dod":
-        now_ts = time.time()
-        h24 = _codex_tokens_window(now_ts - 86400, now_ts)
-        stats.append({"label": "24H tok", "value": h24})
-    elif today_tok or week_tok:
-        stats.append({"label": "Today tok", "value": today_tok})
-        stats.append({"label": "Week tok", "value": week_tok})
+    stats = []  # filled by page_cloud() from cloud_tokens_range(), same basis as the hero (Neon H3)
     providers.append({
         "id": "codex",
         "title": "Codex / GPT",
@@ -1673,6 +1715,7 @@ def db():
     c = sqlite3.connect(DB, timeout=10)
     c.execute("""CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, ts REAL, model TEXT, endpoint TEXT,
       input_tokens INTEGER, output_tokens INTEGER, duration_s REAL, eval_s REAL, status INTEGER, source TEXT, dedupe TEXT UNIQUE, request_count INTEGER DEFAULT 1)""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_requests_source_ts ON requests(source, ts)")
     return c
 
 def log_row(**r):
@@ -1939,6 +1982,8 @@ def _grok_usage_segments():
         yr = datetime.fromtimestamp(t).year
         if prev is None or rs != prev[2]:
             rts = _reset_ts(rs, yr)
+            if rts and rts < t - 8 * 86400:  # "Sat Jan 2" seen in late Dec belongs to next year (Neon M3)
+                rts = _reset_ts(rs, yr + 1) or rts
             start = (rts - 7 * 86400) if rts else t
             if prev is not None:
                 start = max(start, prev[0])
@@ -2115,13 +2160,18 @@ def _gemini_events():
                     sig_parts.append((path, int(st.st_mtime), int(st.st_size)))
                 except OSError:
                     continue
+                try:  # agy writes through SQLite WAL; the .db mtime lags until checkpoint (Neon M11)
+                    wst = os.stat(path + "-wal")
+                    sig_parts.append((path + "-wal", wst.st_mtime_ns, int(wst.st_size)))
+                except OSError:
+                    pass
         except OSError:
             continue
     sig = tuple(sig_parts)
     now = time.time()
     with _gemini_ev_lock:
         cache = _gemini_ev_cache
-        if cache["sig"] == sig and cache["events"] and (now - cache["ts"]) < 30:
+        if cache["sig"] is not None and cache["sig"] == sig and (now - cache["ts"]) < 30:
             return cache["events"]
     events = []
     for folder, acct in AGY_CONV_DIRS:
@@ -2264,7 +2314,7 @@ def cloud_tokens_range(range_key="all", window=None):
     if window is not None:
         s_ts, e_ts = window
         codex = _codex_tokens_window(s_ts, e_ts)
-        ds = _opencode_window_tokens(int(s_ts * 1000), int(e_ts * 1000), "deepseek")
+        ds = _opencode_window_tokens(int(s_ts * 1000), int(e_ts * 1000), OPENCODE_CLOUD_BUCKETS)
         gem = gemini_tokens_window(s_ts, e_ts)
         return codex + ds + grok_tokens_window(s_ts, e_ts) + gem, codex, ds, gem
     key, s_ms, e_ms = _opencode_range_bounds_ms(range_key)
@@ -2273,7 +2323,7 @@ def cloud_tokens_range(range_key="all", window=None):
         codex = _codex_tokens_window(0, time.time() + 60)
     else:
         codex = _codex_tokens_window(s_ms / 1000.0, e_ms / 1000.0)
-    ds = int(_opencode_agg(key, bucket="deepseek").get("tot") or 0)
+    ds = int(_opencode_agg(key, bucket=OPENCODE_CLOUD_BUCKETS).get("tot") or 0)
     gk = grok_tokens_window(None if s_ms is None else s_ms / 1000.0, None if s_ms is None else e_ms / 1000.0)
     gem = gemini_tokens_window(
         None if s_ms is None else s_ms / 1000.0,
@@ -2295,7 +2345,7 @@ def _opencode_window_tokens(s_ms, e_ms, bucket):
     t = 0
     for raw, n in rows:
         mid, pid = _opencode_model_parts(raw)
-        if _opencode_bucket(mid, pid) == bucket:
+        if _opencode_bucket(mid, pid) in ((bucket,) if isinstance(bucket, str) else tuple(bucket)):
             t += int(n or 0)
     return t
 
@@ -3001,9 +3051,9 @@ function setDseg(el, text){{
   if(!el) return;
   el.textContent=text;
   el.setAttribute('data-val', text);
-  el.setAttribute('data-ghost', String(text).replace(/\d/g,'8'));
+  el.setAttribute('data-ghost', String(text).replace(/\\d/g,'8'));
 }}
-function fmt(n){{return String(Math.trunc(n||0)).replace(/\B(?=(\d{{3}})+(?!\d))/g,',');}}
+function fmt(n){{return String(Math.trunc(n||0)).replace(/\\B(?=(\\d{{3}})+(?!\\d))/g,',');}}
 function applyHero(d){{
   var lbl=$('hero-lbl'); if(lbl) lbl.textContent=d.hero_label;
   setDseg($('hero-odo'), d.tot_fmt);
@@ -3133,7 +3183,7 @@ def page_mobile():
     dayrows = "".join(dayrows) or (
         "<li class=muted>The silence before the storm. Point a client at port %d.</li>" % PROXY_PORT
     )
-    _tot = sum(t or 0 for _, _, t in models) or 1
+    _tot = (int(tin or 0) + int(tout or 0)) or 1  # all local tokens, not just the top 3 (Neon H8)
     # OpenCode → Spark local usage as a Hall of Fame entry (same card style).
     # Tokens already flow through the proxy; do not inflate _tot.
     # Attribution by serving model: OpenCode's local Flash calls already sit in the proxy model rows.
@@ -3409,7 +3459,7 @@ body{{padding:calc(16px + var(--safe-t)) calc(14px + var(--safe-r)) calc(22px + 
 .hdr{{gap:12px;}}
 .wl-row{{gap:8px;}}
 .range-tog{{margin-top:6px;gap:4px;}}
-.hero{{padding:18px 12px 16px;gap:10px;}}
+.hero{{padding:18px 12px 38px;gap:10px;}}
 .panel{{gap:14px;padding:16px 14px;}}
 .grid{{grid-template-columns:1fr;gap:12px;}}
 .card{{padding:14px 12px;gap:6px;}}
@@ -3537,9 +3587,9 @@ function setDseg(el, text){{
   if(!el) return;
   el.textContent=text;
   el.setAttribute('data-val', text);
-  el.setAttribute('data-ghost', String(text).replace(/\d/g,'8'));
+  el.setAttribute('data-ghost', String(text).replace(/\\d/g,'8'));
 }}
-function fmt(n){{return String(Math.trunc(n||0)).replace(/\B(?=(\d{{3}})+(?!\d))/g,',');}}
+function fmt(n){{return String(Math.trunc(n||0)).replace(/\\B(?=(\\d{{3}})+(?!\\d))/g,',');}}
 function applyHero(d){{
   var lbl=$('hero-lbl'); if(lbl) lbl.textContent=d.hero_label;
   setDseg($('hero-odo'), d.tot_fmt);
@@ -3615,31 +3665,15 @@ def page_cloud(mobile=False, range_key="all"):
     cov_bits = []
     for _p in providers:
         if _p.get("id") == "deepseek-opencode":
-            cov_bits.append("DeepSeek (via OpenCode): real (%s) from opencode.db deepseek* sessions" % RANGE_META.get(rk, (rk,))[0].lower())
+            cov_bits.append("DeepSeek (via OpenCode): real (%s) from opencode.db, DeepSeek plus other OpenCode cloud models" % RANGE_META.get(rk, (rk,))[0].lower())
         elif _p.get("id") == "codex":
-            cov_bits.append("Codex: today/week/all + rolling 24H from rollout event deltas; other tabs approximate")
+            cov_bits.append("Codex: uncached input + output from rollout events, same basis as the total above")
         elif _p.get("id") == "grok":
             cov_bits.append("Grok: estimated tokens from % gained between refreshes (~2.81M per 1%), counted in every range")
         elif _p.get("id") == "gemini":
             cov_bits.append("Gemini: real input+output from agy conversation DBs on both accounts (thinking already in output; cache reads excluded)")
     range_cov = " · ".join(cov_bits)
     range_tabs = range_tabs_html(rk, include_mobile=False)
-    if rk == "dod":
-        for _p in providers:
-            if _p.get("id") == "codex":
-                _p["stats"] = [s for s in (_p.get("stats") or []) if s.get("label") == "24H tok"]
-            if _p.get("id") == "grok":
-                pass
-    elif rk == "today":
-        for _p in providers:
-            if _p.get("id") == "codex":
-                _p["stats"] = [s for s in (_p.get("stats") or []) if s.get("label") == "Today tok"]
-            if _p.get("id") == "grok":
-                pass
-    elif rk not in ("all", "weekly"):
-        for _p in providers:
-            if _p.get("id") == "grok":
-                pass
 
     # Hero follows the selected range tab (was always all-time).
     try:
@@ -3651,11 +3685,12 @@ def page_cloud(mobile=False, range_key="all"):
     except Exception:
         cloud_tot, _codex_tot, _grok_tot = cloud_total_tokens()
     _grok_rng = max(0, int(cloud_tot or 0) - int(_codex_tot or 0) - int(_ds_tot or 0) - int(_gem_tot or 0)) if "_ds_tot" in locals() else None
-    if _grok_rng is not None:
-        for _p in providers:
-            if _p.get("id") == "grok":
-                _lbl = {"today": "Today", "dod": "24H", "weekly": "7D", "mtd": "MTD", "monthly": "30D", "yearly": "YTD"}.get(rk, "All")
-                _p["stats"] = [{"label": _lbl + " tok (est.)", "value": _grok_rng}]
+    _lbl = {"today": "Today", "dod": "24H", "weekly": "7D", "mtd": "MTD", "monthly": "30D", "yearly": "YTD"}.get(rk, "All")
+    for _p in providers:
+        if _p.get("id") == "codex":
+            _p["stats"] = [{"label": _lbl + " tok", "value": int(_codex_tot or 0)}]
+        elif _p.get("id") == "grok" and _grok_rng is not None:
+            _p["stats"] = [{"label": _lbl + " tok (est.)", "value": _grok_rng}]
     hero_lbl_cloud = "TOTAL CLOUD TOKENS · " + {"today": "TODAY", "dod": "24H", "weekly": "7D", "mtd": "MTD", "monthly": "30D", "yearly": "YTD"}.get(rk, "ALL TIME")
     if mobile:
         # Compact the four-source layout: short coverage, no overflowing Gemini plan/note.
@@ -4156,24 +4191,36 @@ def office2d_tokens_payload(n=7):
             _k, start_ms, _e = _opencode_range_bounds_ms("monthly")
             con = _sq.connect("file:%s?mode=ro" % OPENCODE_DB, uri=True)
             try:
-                rows = con.execute("SELECT model,time_created,COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0) FROM session_v2 WHERE time_created>=?", (start_ms,)).fetchall()
+                rows = con.execute("SELECT json_extract(data,'$.model'),time_created,COALESCE(json_extract(data,'$.tokens.input'),0)+COALESCE(json_extract(data,'$.tokens.output'),0)+COALESCE(json_extract(data,'$.tokens.reasoning'),0) FROM session_message WHERE type='assistant' AND time_created>=?", (start_ms,)).fetchall()
             finally:
                 con.close()
             for raw, tc, tot in rows:
                 mid, pid = _opencode_model_parts(raw)
                 if _opencode_bucket(mid, pid) not in ("deepseek", "opencode-other"):
                     continue
-                d = datetime.fromtimestamp(tc / 1000).date().isoformat()
+                d = datetime.fromtimestamp(tc / 1000, ZoneInfo("America/New_York")).date().isoformat()
                 if d in days:
                     oc[d] = oc.get(d, 0) + int(tot or 0)
     except Exception:
         pass
+    gem = {}
+    try:
+        from datetime import date as _date
+        _et = ZoneInfo("America/New_York")
+        for d in days:
+            _d0 = datetime.combine(_date.fromisoformat(d), datetime.min.time(), _et)
+            _d1 = _d0 + timedelta(days=1)
+            v = gemini_tokens_window(_d0.timestamp(), _d1.timestamp())
+            if v:
+                gem[d] = v
+    except Exception:
+        pass
     cloud = [(codex[d] if d in codex else None) for d in days]
-    cloud = [None if (v is None and d not in oc) else (v or 0) + oc.get(d, 0) for v, d in zip(cloud, days)]
+    cloud = [None if (v is None and d not in oc and d not in gem) else (v or 0) + oc.get(d, 0) + gem.get(d, 0) for v, d in zip(cloud, days)]
     if all(v is None for v in cloud):
         cloud = None
     return {"days": days, "cloud": cloud, "local": local,
-            "cloud_sources": "codex per-day deltas from rollouts, cached input excluded + opencode cloud sessions; grok excluded (plan % only, no token counts)",
+            "cloud_sources": "codex per-day deltas from rollouts, cached input excluded + opencode cloud messages + gemini/agy; grok excluded (plan % only, no token counts)",
             "codex_with_cached": [codex_raw.get(d) for d in days], "local_source": "stats.db requests " + LOCAL_SOURCE_SQL, "now": time.time()}
 
 def office_json_payload(since_sec=None):
@@ -4198,7 +4245,7 @@ def office3d_safe_file(rel):
     if not rel or ".." in rel.split("/"):
         return None
     fp = (root / rel).resolve()
-    if not str(fp).startswith(str(root)):
+    if not fp.is_relative_to(root) or ".bak" in fp.name:
         return None
     if not fp.is_file():
         return None
@@ -4494,7 +4541,7 @@ class Dash(http.server.BaseHTTPRequestHandler):
             root = (Path(__file__).resolve().parent / "office2d").resolve()
             rel = path[len("/office2d"):].lstrip("/") or "index.html"
             fp = (root / rel).resolve()
-            if ".." in rel.split("/") or not str(fp).startswith(str(root)) or not fp.is_file():
+            if ".." in rel.split("/") or not fp.is_relative_to(root) or ".bak" in fp.name or not fp.is_file():
                 self._send(404, b"not found", "text/plain; charset=utf-8"); return
             ctype = {".html":"text/html; charset=utf-8",".js":"application/javascript; charset=utf-8",".ttf":"font/ttf",".css":"text/css"}.get(fp.suffix.lower(), "application/octet-stream")
             b = fp.read_bytes()
@@ -4566,5 +4613,6 @@ if __name__ == "__main__":
     if a.backfill is not None:
         backfill(float(a.backfill) if a.backfill else None); sys.exit()
     threading.Thread(target=TS((DASH_BIND, DASH_PORT), Dash).serve_forever, daemon=True).start()
+    threading.Thread(target=_cloud_snapshot_loop, name="cloud-snapshots", daemon=True).start()
     print(f"proxy {PROXY_BIND}:{PROXY_PORT} -> {UP_HOST}:{UP_PORT}; dashboard http://{DASH_BIND}:{DASH_PORT}", flush=True)
     TS((PROXY_BIND, PROXY_PORT), Proxy).serve_forever()
