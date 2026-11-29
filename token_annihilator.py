@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Token Annihilation Dashboard: transparent Ollama token-counting proxy + tiny dashboard. Stdlib only."""
-import http.client, http.server, json, math, os, re, sqlite3, subprocess, sys, threading, time, html
+import glob, http.client, http.server, json, math, os, re, sqlite3, struct, subprocess, sys, threading, time, html
 from datetime import datetime
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -1170,7 +1170,7 @@ def _pct_meter_html(n, pct, rising=True):
 
 
 def cloud_total_tokens():
-    """ /cloud hero: Codex all-history session tokens + Grok used_pct * GROK_TOKENS_PER_PCT. """
+    """ /cloud hero fallback: Codex all-history + Grok used_pct * GROK_TOKENS_PER_PCT + Gemini/agy. """
     try:
         _today, _week, codex = _codex_session_token_totals()
     except Exception:
@@ -1189,7 +1189,11 @@ def cloud_total_tokens():
         pass
     codex = int(codex or 0)
     grok_tok = int(grok_tok or 0)
-    return codex + grok_tok, codex, grok_tok
+    try:
+        gem_tok = int(gemini_tokens_window() or 0)
+    except Exception:
+        gem_tok = 0
+    return codex + grok_tok + gem_tok, codex, grok_tok
 
 
 OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
@@ -1581,6 +1585,9 @@ def load_cloud_providers(range_key="all"):
 
     # 3) DeepSeek via OpenCode (cloud). Spark-local OpenCode usage lives on LOCAL.
     providers.append(_deepseek_via_opencode_provider(range_key))
+
+    # 4) Gemini / Antigravity CLI (both accounts: agy + agy-alt). One line, all models.
+    providers.append(_gemini_via_agy_provider(range_key))
     return providers
 
 def render_cloud_usage_cards(providers, compact=False, show_stats=None):
@@ -1639,7 +1646,16 @@ def render_cloud_usage_cards(providers, compact=False, show_stats=None):
                     "</div>" % (lab, val_s)
                 )
             if note and status == "live":
-                body.append("<div class='cluse-detail muted'>%s</div>" % note)
+                short = html.escape(str(p.get("note_short") or ""))
+                if compact and short:
+                    body.append(
+                        "<details class='cluse-detail muted cluse-more'>"
+                        "<summary title='%s'>%s</summary>"
+                        "<div>%s</div></details>"
+                        % (note, short, note)
+                    )
+                else:
+                    body.append("<div class='cluse-detail muted'>%s</div>" % note)
         cards.append(
             "<div class='card cluse-card status-%s' data-provider='%s'>"
             "<div class=cluse-card-hd>"
@@ -1945,14 +1961,312 @@ def grok_tokens_window(s_ts=None, e_ts=None):
         tot += pct * frac
     return int(round(tot * float(GROK_TOKENS_PER_PCT)))
 
+# --- Gemini / Antigravity CLI usage (agy + agy-alt conversation DBs) ---
+# Token counts come from per-step usage in conversation sqlite metadata
+# (same figures as stream-json result.usage). No credentials are read.
+# Total = input + output (output already includes thinking). Cache reads
+# are recorded but excluded, matching Codex/DeepSeek cloud totals.
+AGY_CONV_DIRS = (
+    (os.path.expanduser("~/.gemini/antigravity-cli/conversations"), "main"),
+    (os.path.expanduser("~/agy-alt/.gemini/antigravity-cli/conversations"), "alt"),
+)
+_AGY_MODEL_RE = re.compile(
+    rb"(gemini-4-neon-high|gemini-4-hydrogen-tiered-xhigh|"
+    rb"gemini-4-hydrogen-tiered-high|gemini-4-neon|"
+    rb"gemini-3\.8-flash[A-Za-z0-9._-]*|"
+    rb"claude-[A-Za-z0-9._-]+|gpt-[A-Za-z0-9._-]+|"
+    rb"gemini-[A-Za-z0-9._-]*astra[A-Za-z0-9._-]*|"
+    rb"gemini-[A-Za-z0-9._]+)",
+    re.I,
+)
+_gemini_ev_lock = threading.Lock()
+_gemini_ev_cache = {"sig": None, "ts": 0.0, "events": []}
+
+
+def _agy_varint(data, i):
+    v = 0
+    shift = 0
+    n = len(data)
+    while i < n:
+        b = data[i]
+        i += 1
+        v |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return v, i
+        shift += 7
+        if shift > 70:
+            return None, i
+    return None, i
+
+
+def _agy_fields(data):
+    """Yield (field_num, varint_or_None, bytes_or_None) from a protobuf message."""
+    i = 0
+    n = len(data)
+    while i < n:
+        key, i2 = _agy_varint(data, i)
+        if key is None:
+            break
+        fn, wt = key >> 3, key & 7
+        i = i2
+        if wt == 0:
+            val, i = _agy_varint(data, i)
+            if val is None:
+                break
+            yield fn, val, None
+        elif wt == 1:
+            if i + 8 > n:
+                break
+            i += 8
+        elif wt == 5:
+            if i + 4 > n:
+                break
+            i += 4
+        elif wt == 2:
+            ln, i = _agy_varint(data, i)
+            if ln is None or i + ln > n:
+                break
+            yield fn, None, data[i:i + ln]
+            i += ln
+        else:
+            break
+
+
+def _agy_usage_from_metadata(meta):
+    """Return (unix_ts, usage_dict) from a conversation step metadata blob, or (None, None)."""
+    ts = None
+    usage = None
+    for fn, val, blob in _agy_fields(meta):
+        if fn == 1 and blob is not None:
+            for fn2, val2, _b2 in _agy_fields(blob):
+                if fn2 == 1 and val2 is not None:
+                    ts = int(val2)
+        elif fn == 9 and blob is not None:
+            inp = out = cache = think = 0
+            seen = False
+            for fn2, val2, _b2 in _agy_fields(blob):
+                if val2 is None:
+                    continue
+                if fn2 == 2:
+                    inp = int(val2); seen = True
+                elif fn2 == 3:
+                    out = int(val2); seen = True
+                elif fn2 == 5:
+                    cache = int(val2); seen = True
+                elif fn2 == 9:
+                    think = int(val2); seen = True
+            if seen:
+                usage = {
+                    "input": inp, "output": out, "cache": cache,
+                    "thinking": think, "total": inp + out,
+                }
+    return ts, usage
+
+
+def _agy_model_from_db(dbp):
+    """Best-effort model id from gen_metadata text; never reads auth files."""
+    counts = {}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True)
+        try:
+            for (blob,) in con.execute("SELECT data FROM gen_metadata"):
+                if not blob:
+                    continue
+                for m in _AGY_MODEL_RE.findall(blob[:65536]):
+                    s = m.decode("ascii", "replace")
+                    if "http" in s or len(s) < 6:
+                        continue
+                    counts[s] = counts.get(s, 0) + 1
+        finally:
+            con.close()
+    except Exception:
+        return ""
+    if not counts:
+        return ""
+    # Prefer the most specific known name, then frequency.
+    def _rank(k):
+        low = k.lower()
+        spec = 0
+        if "neon-high" in low:
+            spec = 5
+        elif "xhigh" in low:
+            spec = 4
+        elif "hydrogen" in low:
+            spec = 3
+        elif "astra" in low or "opus" in low or "claude" in low:
+            spec = 2
+        elif low.startswith("gemini-") or low.startswith("gpt-"):
+            spec = 1
+        return (spec, counts[k], len(k))
+    return max(counts, key=_rank)
+
+
+def _gemini_events():
+    """All per-step Gemini/agy token events from both account conversation dirs."""
+    sig_parts = []
+    for folder, _acct in AGY_CONV_DIRS:
+        try:
+            for name in sorted(os.listdir(folder)):
+                if not name.endswith(".db"):
+                    continue
+                path = os.path.join(folder, name)
+                try:
+                    st = os.stat(path)
+                    sig_parts.append((path, int(st.st_mtime), int(st.st_size)))
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    sig = tuple(sig_parts)
+    now = time.time()
+    with _gemini_ev_lock:
+        cache = _gemini_ev_cache
+        if cache["sig"] == sig and cache["events"] and (now - cache["ts"]) < 30:
+            return cache["events"]
+    events = []
+    for folder, acct in AGY_CONV_DIRS:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".db"):
+                continue
+            dbp = os.path.join(folder, name)
+            conv_id = name[:-3]
+            model = _agy_model_from_db(dbp)
+            try:
+                con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True)
+                try:
+                    rows = con.execute("SELECT metadata FROM steps").fetchall()
+                finally:
+                    con.close()
+            except Exception:
+                continue
+            for (meta,) in rows:
+                if not meta:
+                    continue
+                ts, usage = _agy_usage_from_metadata(meta)
+                if not usage:
+                    continue
+                ev = dict(usage)
+                ev["ts"] = ts
+                ev["account"] = acct
+                ev["model"] = model or ""
+                ev["conv"] = conv_id
+                events.append(ev)
+    with _gemini_ev_lock:
+        _gemini_ev_cache["sig"] = sig
+        _gemini_ev_cache["ts"] = now
+        _gemini_ev_cache["events"] = events
+    return events
+
+
+def _gemini_agg(range_key="all", window=None):
+    """Sum real agy token counts for a range. Does not invent or estimate."""
+    if window is not None:
+        s_ts, e_ts = window
+        key = "window"
+    else:
+        key, s_ms, e_ms = _opencode_range_bounds_ms(range_key)
+        s_ts = None if s_ms is None else (s_ms / 1000.0)
+        e_ts = None if e_ms is None else (e_ms / 1000.0)
+    tot = inp = out = cache = think = 0
+    sessions = set()
+    by_acct = {}
+    by_model = {}
+    for ev in _gemini_events():
+        ts = ev.get("ts")
+        if ts is None:
+            continue
+        if s_ts is not None and ts < s_ts:
+            continue
+        if e_ts is not None and ts >= e_ts:
+            continue
+        tot += ev["total"]
+        inp += ev["input"]
+        out += ev["output"]
+        cache += ev["cache"]
+        think += ev["thinking"]
+        sessions.add((ev["account"], ev["conv"]))
+        acct = ev["account"]
+        rec = by_acct.setdefault(acct, {"tot": 0, "sessions": set()})
+        rec["tot"] += ev["total"]
+        rec["sessions"].add(ev["conv"])
+        mdl = ev.get("model") or "unlabeled"
+        by_model[mdl] = by_model.get(mdl, 0) + ev["total"]
+    acct_out = {}
+    for acct, rec in by_acct.items():
+        acct_out[acct] = {"tot": rec["tot"], "n": len(rec["sessions"])}
+    return {
+        "ok": True, "range_key": key,
+        "tot": tot, "tin": inp, "tout": out, "tcache": cache, "tthink": think,
+        "n": len(sessions), "by_account": acct_out, "by_model": by_model,
+    }
+
+
+def gemini_tokens_window(s_ts=None, e_ts=None):
+    if s_ts is None and e_ts is None:
+        return int(_gemini_agg("all").get("tot") or 0)
+    return int(_gemini_agg(window=(s_ts if s_ts is not None else 0, e_ts if e_ts is not None else time.time() + 60)).get("tot") or 0)
+
+
+def _gemini_via_agy_provider(range_key="all"):
+    """Cloud card: Gemini / Antigravity CLI usage from both accounts."""
+    agg = _gemini_agg(range_key)
+    if not agg["n"] and not agg["tot"]:
+        return {
+            "id": "gemini", "title": "Gemini",
+            "status": "awaiting", "plan": "Antigravity CLI",
+            "meters": [], "stats": [],
+            "note": "no data yet — no agy conversation usage in this range",
+            "range_real": True, "range_key": agg["range_key"],
+        }
+    key = agg["range_key"]
+    acct_bits = []
+    for acct in ("main", "alt"):
+        rec = (agg.get("by_account") or {}).get(acct)
+        if rec:
+            acct_bits.append("%s %s" % (acct, "{:,}".format(rec["tot"])))
+    model_bits = []
+    for mdl, n in sorted((agg.get("by_model") or {}).items(), key=lambda kv: kv[1], reverse=True):
+        if n <= 0:
+            continue
+        model_bits.append("%s %s" % (mdl, "{:,}".format(n)))
+    note_parts = []
+    if acct_bits:
+        note_parts.append(" · ".join(acct_bits))
+    if model_bits:
+        note_parts.append("models: " + ", ".join(model_bits[:6]))
+    note_parts.append("thinking included in output · cache reads excluded")
+    return {
+        "id": "gemini",
+        "title": "Gemini",
+        "status": "live",
+        "plan": "Antigravity CLI · both accounts",
+        "meters": [],
+        "stats": [
+            {"label": "Tokens", "value": agg["tot"]},
+            {"label": "Sessions", "value": agg["n"]},
+            {"label": "In", "value": agg["tin"]},
+            {"label": "Out", "value": agg["tout"]},
+        ],
+        "note": " · ".join(note_parts),
+        "range_real": True, "range_key": key,
+        "by_account": agg.get("by_account") or {},
+        "by_model": agg.get("by_model") or {},
+    }
+
+
 def cloud_tokens_range(range_key="all", window=None):
-    """Cloud tokens by serving model: Codex (uncached in + out) + OpenCode DeepSeek (in + out + reasoning, cache reads excluded).
+    """Cloud tokens by serving model: Codex (uncached in + out) + Gemini/agy (in + out, thinking already in output, cache excluded) + OpenCode DeepSeek (in + out + reasoning, cache reads excluded).
     Grok is included as an estimate: pct gained between refreshes x GROK_TOKENS_PER_PCT."""
     if window is not None:
         s_ts, e_ts = window
         codex = _codex_tokens_window(s_ts, e_ts)
         ds = _opencode_window_tokens(int(s_ts * 1000), int(e_ts * 1000), "deepseek")
-        return codex + ds + grok_tokens_window(s_ts, e_ts), codex, ds
+        gem = gemini_tokens_window(s_ts, e_ts)
+        return codex + ds + grok_tokens_window(s_ts, e_ts) + gem, codex, ds, gem
     key, s_ms, e_ms = _opencode_range_bounds_ms(range_key)
     if s_ms is None:
         # Same basis as every other range: uncached input + output (was total incl. cache reads).
@@ -1961,7 +2275,11 @@ def cloud_tokens_range(range_key="all", window=None):
         codex = _codex_tokens_window(s_ms / 1000.0, e_ms / 1000.0)
     ds = int(_opencode_agg(key, bucket="deepseek").get("tot") or 0)
     gk = grok_tokens_window(None if s_ms is None else s_ms / 1000.0, None if s_ms is None else e_ms / 1000.0)
-    return codex + ds + gk, codex, ds
+    gem = gemini_tokens_window(
+        None if s_ms is None else s_ms / 1000.0,
+        None if s_ms is None else e_ms / 1000.0,
+    )
+    return codex + ds + gk + gem, codex, ds, gem
 
 
 def _opencode_window_tokens(s_ms, e_ms, bucket):
@@ -2021,8 +2339,8 @@ def stats_payload(range_key="all", cloud=False):
     cloud_tot = codex_t = ds_t = None
     if cloud:
         if key == "dod":
-            cloud_tot, codex_t, ds_t = cloud_tokens_range(window=(cur_start, cur_end))
-            pc, _, _ = cloud_tokens_range(window=(prev_start, prev_end))
+            cloud_tot, codex_t, ds_t, gem_t = cloud_tokens_range(window=(cur_start, cur_end))
+            pc, _, _, _ = cloud_tokens_range(window=(prev_start, prev_end))
             ptot2 = ptot + pc
             tot2 = tot + cloud_tot
             abs_d = tot2 - ptot2
@@ -2031,14 +2349,15 @@ def stats_payload(range_key="all", cloud=False):
                      "dir": "up" if abs_d > 0 else ("down" if abs_d < 0 else "flat"),
                      "label": "vs prior 24H"}
         else:
-            cloud_tot, codex_t, ds_t = cloud_tokens_range(key)
+            cloud_tot, codex_t, ds_t, gem_t = cloud_tokens_range(key)
         tot = tot + cloud_tot
         hero_lbl = hero_lbl + " + CLOUD"
     tps_v = float(tps) if tps else 0.0
     return {
         "cloud": bool(cloud), "local_tot": local_tot, "cloud_tot": cloud_tot,
         "cloud_codex": codex_t, "cloud_deepseek": ds_t,
-        "cloud_grok": (cloud_tot - (codex_t or 0) - (ds_t or 0)) if cloud_tot is not None else None,
+        "cloud_gemini": gem_t if cloud else None,
+        "cloud_grok": (cloud_tot - (codex_t or 0) - (ds_t or 0) - (gem_t or 0)) if cloud_tot is not None else None,
         "range": key, "short": short, "hero_label": hero_lbl, "subtitle": subtitle,
         "start": start, "end": end,
         "tin": tin, "tout": tout, "tot": tot, "nreq": nreq,
@@ -2093,7 +2412,7 @@ def range_tabs_html(active="all", include_mobile=False, include_cloud=False):
             % (on, key, "true" if key == active else "false", title, short)
         )
     if include_cloud:
-        btns.append('<button type="button" class="rtab ctog" id="cloud-tog" aria-pressed="false" title="Add cloud tokens (Codex + DeepSeek + Grok est.) to the local total">+ CLOUD</button>')
+        btns.append('<button type="button" class="rtab ctog" id="cloud-tog" aria-pressed="false" title="Add cloud tokens (Codex + Gemini + DeepSeek + Grok est.) to the local total">+ CLOUD</button>')
     if include_mobile:
         btns.append('<a class="rtab rtab-link" href="/m" title="Open mobile view">MOBILE</a>')
     return "".join(btns)
@@ -3288,7 +3607,7 @@ if(active!=='all' || cloudOn) loadRange(active, true); else localStorage.setItem
 
 
 def page_cloud(mobile=False, range_key="all"):
-    """Dedicated Cloud Usage dashboard (Codex/GPT, Grok Bot, DeepSeek via OpenCode)."""
+    """Dedicated Cloud Usage dashboard (Codex/GPT, Grok Bot, Gemini, DeepSeek via OpenCode)."""
     rk = (range_key or "all").lower()
     rk = RANGE_ALIASES.get(rk, rk)
     if rk not in RANGES: rk = "all"
@@ -3301,6 +3620,8 @@ def page_cloud(mobile=False, range_key="all"):
             cov_bits.append("Codex: today/week/all + rolling 24H from rollout event deltas; other tabs approximate")
         elif _p.get("id") == "grok":
             cov_bits.append("Grok: estimated tokens from % gained between refreshes (~2.81M per 1%), counted in every range")
+        elif _p.get("id") == "gemini":
+            cov_bits.append("Gemini: real input+output from agy conversation DBs on both accounts (thinking already in output; cache reads excluded)")
     range_cov = " · ".join(cov_bits)
     range_tabs = range_tabs_html(rk, include_mobile=False)
     if rk == "dod":
@@ -3324,18 +3645,36 @@ def page_cloud(mobile=False, range_key="all"):
     try:
         if rk == "dod":
             _now = time.time()
-            cloud_tot, _codex_tot, _ds_tot = cloud_tokens_range(window=(_now - 86400, _now))
+            cloud_tot, _codex_tot, _ds_tot, _gem_tot = cloud_tokens_range(window=(_now - 86400, _now))
         else:
-            cloud_tot, _codex_tot, _ds_tot = cloud_tokens_range(rk)
+            cloud_tot, _codex_tot, _ds_tot, _gem_tot = cloud_tokens_range(rk)
     except Exception:
         cloud_tot, _codex_tot, _grok_tot = cloud_total_tokens()
-    _grok_rng = max(0, int(cloud_tot or 0) - int(_codex_tot or 0) - int(_ds_tot or 0)) if "_ds_tot" in locals() else None
+    _grok_rng = max(0, int(cloud_tot or 0) - int(_codex_tot or 0) - int(_ds_tot or 0) - int(_gem_tot or 0)) if "_ds_tot" in locals() else None
     if _grok_rng is not None:
         for _p in providers:
             if _p.get("id") == "grok":
                 _lbl = {"today": "Today", "dod": "24H", "weekly": "7D", "mtd": "MTD", "monthly": "30D", "yearly": "YTD"}.get(rk, "All")
                 _p["stats"] = [{"label": _lbl + " tok (est.)", "value": _grok_rng}]
     hero_lbl_cloud = "TOTAL CLOUD TOKENS · " + {"today": "TODAY", "dod": "24H", "weekly": "7D", "mtd": "MTD", "monthly": "30D", "yearly": "YTD"}.get(rk, "ALL TIME")
+    if mobile:
+        # Compact the four-source layout: short coverage, no overflowing Gemini plan/note.
+        range_cov = "Codex: real tokens · Grok: plan-% est. · Gemini: real agy tokens · DeepSeek: opencode.db"
+        for _p in providers:
+            if _p.get("id") != "gemini":
+                continue
+            _p["plan"] = "agy + agy-alt"
+            bits = []
+            for _acct in ("main", "alt"):
+                _rec = (_p.get("by_account") or {}).get(_acct)
+                if _rec:
+                    bits.append("%s %s" % (_acct, "{:,}".format(_rec["tot"])))
+            _models = _p.get("by_model") or {}
+            _top = sorted(_models.items(), key=lambda kv: kv[1], reverse=True)
+            if _top:
+                bits.append(_top[0][0])
+            if bits:
+                _p["note_short"] = " · ".join(bits)
     cards = render_cloud_usage_cards(providers, compact=bool(mobile), show_stats=True)
     tot_s = fmt(cloud_tot)
     tot_ghost = ghost_digits(tot_s)
@@ -3356,8 +3695,8 @@ def page_cloud(mobile=False, range_key="all"):
         grid_cols = "1fr"
         cluster_max = "480px"
         hero_tog_css = """.hero{padding-top:46px;}
-.hero .range-tog{position:static;display:flex;flex-wrap:wrap;justify-content:center;gap:2px;width:100%;max-width:100%;border:1px solid var(--line-strong);border-radius:4px;background:#040806;padding:2px;overflow:hidden;}
-.hero .range-tog .rtab{appearance:none;cursor:pointer;border:1px solid #1a2e1a;background:#0a120c;color:#5a7a5a;font:700 10px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;padding:3px 6px;border-radius:2px;text-decoration:none;display:inline-flex;flex:1 1 auto;min-width:40px;justify-content:center;white-space:nowrap;}
+.hero .range-tog{position:static;display:flex;flex-wrap:nowrap;justify-content:center;gap:1px;width:100%;max-width:100%;border:1px solid var(--line-strong);border-radius:4px;background:#040806;padding:2px;overflow:hidden;box-sizing:border-box;}
+.hero .range-tog .rtab{appearance:none;cursor:pointer;border:1px solid #1a2e1a;background:#0a120c;color:#5a7a5a;font:700 9px/1 var(--mono);letter-spacing:.03em;text-transform:uppercase;padding:3px 2px;border-radius:2px;text-decoration:none;display:inline-flex;flex:1 1 0;min-width:0;justify-content:center;white-space:nowrap;}
 .hero .range-tog .rtab.on{color:#041204;background:var(--green);border-color:var(--green-bright);}"""
         mobile_fluid_css = """
 .hero{container-type:inline-size;}
@@ -3366,13 +3705,25 @@ def page_cloud(mobile=False, range_key="all"):
 .odo-lbl{font-size:clamp(11px,3.6cqi,12px);max-width:100%;overflow-wrap:anywhere;}
 h1{font-size:clamp(14px,5vw,16px);}
 .panel.cluse h2{font-size:clamp(11px,3.6vw,14px);}
-.cluse-card{container-type:inline-size;}
+.cluse-grid{grid-template-columns:1fr;gap:12px;}
+.cluse-card{container-type:inline-size;overflow:hidden;min-width:0;}
+.cluse-card-hd{gap:8px;min-width:0;}
 .cluse-title{font-size:clamp(11px,4.2cqi,16px);}
+.cluse-plan{flex-shrink:1;min-width:0;}
 .cluse-pct{font-size:clamp(18px,8cqi,22px);}
 .cluse-stat-val{font-size:clamp(12px,4.2cqi,14px);}
 .cluse-note{font-size:clamp(11px,3.6vw,13px);}
+.cluse-detail{overflow:hidden;max-width:100%;}
+.cluse-more{padding:0;}
+.cluse-more summary{cursor:pointer;list-style:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+.cluse-more summary::-webkit-details-marker{display:none;}
+.cluse-more summary::after{content:" ▾";opacity:.7;}
+.cluse-more[open] summary{white-space:normal;margin-bottom:4px;}
+.cluse-more[open] summary::after{content:" ▴";}
+.range-cov{margin:0 0 8px;overflow:hidden;}
 .tagline{font-size:clamp(11px,3.6vw,13px);}
 .foot{font-size:clamp(11px,3.2vw,12px);}
+.foot-bar .foot{padding:0 108px 0 0;line-height:1.25;}
 """
     else:
         mobile_fluid_css = ""
@@ -3385,7 +3736,7 @@ h1{font-size:clamp(14px,5vw,16px);}
 }
 .dash-toggle:hover{color:var(--green-mid);border-color:var(--line);}"""
         body_pad = "calc(14px + var(--safe-t)) calc(16px + var(--safe-r)) calc(52px + var(--safe-b)) calc(16px + var(--safe-l))"
-        grid_cols = "repeat(3,minmax(0,1fr))"
+        grid_cols = "repeat(auto-fit,minmax(240px,1fr))"
         cluster_max = "1100px"
         hero_tog_css = """.hero .range-tog{position:absolute;top:8px;right:10px;z-index:50;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:1px;max-width:min(52vw,calc(100% - 150px));border:1px solid var(--line-strong);border-radius:4px;background:#040806;padding:1px;}
 .hero .range-tog .rtab{appearance:none;cursor:pointer;border:1px solid #1a2e1a;background:#0a120c;color:#5a7a5a;font:700 10px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;padding:2px 6px;border-radius:2px;text-decoration:none;display:inline-flex;justify-content:center;white-space:nowrap;}
@@ -3514,6 +3865,14 @@ h1{{margin:0;color:var(--green-bright);letter-spacing:.08em;text-transform:upper
   text-transform:uppercase;padding:18px 0;text-align:center;
 }}
 .cluse-card.status-not_linked{{opacity:.72;}}
+.cluse-card[data-provider="gemini"]{{
+  border-color:#3a6a9a;
+  box-shadow:0 0 7px rgba(80,170,255,.32),0 0 15px rgba(80,170,255,.12),inset 0 0 10px rgba(80,170,255,.15);
+}}
+.cluse-card[data-provider="gemini"] .cluse-title,
+.cluse-card[data-provider="gemini"] .cluse-stat-val{{
+  color:#9ad8ff;text-shadow:0 0 5px rgba(80,170,255,.5);
+}}
 .bot-av{{display:inline-block;vertical-align:middle;margin-right:4px;}}
 .cluse-meter-hd .lbl{{display:inline-flex;align-items:center;gap:4px;}}
 .range-cov{{font-size:11px;color:var(--muted);letter-spacing:.03em;margin:0 0 8px;line-height:1.35;}}
@@ -3535,7 +3894,7 @@ h1{{margin:0;color:var(--green-bright);letter-spacing:.08em;text-transform:upper
 <div class=hdr>
   <h1>{T}</h1>
 </div>
-<div class=tagline>Cloud spend and quota (off the Spark) · Codex / GPT · Grok Bot · DeepSeek (via OpenCode) · refreshed {datetime.now():%b %d %H:%M}.</div>
+<div class=tagline>Cloud spend and quota (off the Spark) · Codex / GPT · Grok Bot · Gemini · DeepSeek (via OpenCode) · refreshed {datetime.now():%b %d %H:%M}.</div>
 <div class=hero>
   <div class="view-tog" aria-label="Desktop or mobile">
     <a class="vtab{" on" if not mobile else ""}" href="/cloud" title="Desktop cloud">DESKTOP</a>
@@ -3550,7 +3909,7 @@ h1{{margin:0;color:var(--green-bright);letter-spacing:.08em;text-transform:upper
   <p class="range-cov">{range_cov}</p>
   <div class="cluse-grid">{cards}</div>
 </div>
-<div class="foot-bar"><p class=foot>Quota meters only — Token CEO does not pause queues.</p><div class="mode-tog" aria-label="Local or cloud"><a class="mtab" href="{back_href}" title="Local annihilator">LOCAL</a><a class="mtab on" href="/cloud{"/m" if mobile else ""}" title="Cloud usage">CLOUD</a></div></div>
+<div class="foot-bar"><p class=foot>{"Quota meters only." if mobile else "Quota meters only — Token CEO does not pause queues."}</p><div class="mode-tog" aria-label="Local or cloud"><a class="mtab" href="{back_href}" title="Local annihilator">LOCAL</a><a class="mtab on" href="/cloud{"/m" if mobile else ""}" title="Cloud usage">CLOUD</a></div></div>
 </div>
 <script>(function(){{
 var tabs=document.querySelectorAll('.hero .range-tog .rtab[data-range]');
