@@ -1,0 +1,11 @@
+[Unit]
+Description=Import recorded direct local model token usage into Token Annihilator
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/token-annihilation-dashboard
+ExecStart=/usr/bin/python3 %h/token-annihilation-dashboard/local_usage_sync.py --report %h/token-annihilation-dashboard/local-usage-last-run.json
+TimeoutStartSec=90
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true

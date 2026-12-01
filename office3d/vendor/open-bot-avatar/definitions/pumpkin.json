@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "pumpkin",
+  "name": "Pumpkin",
+  "body": {
+    "path": "M50 28 C70 28 84 40 84 56 C84 74 70 86 50 86 C30 86 16 74 16 56 C16 40 30 28 50 28 Z M46 18 H54 V30 H46 Z"
+  },
+  "eyes": {
+    "x": 50,
+    "y": 52,
+    "spacing": 18,
+    "scale": 1.1
+  }
+}

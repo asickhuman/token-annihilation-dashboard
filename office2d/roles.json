@@ -1,0 +1,20 @@
+{"_doc": "Floor sorting for /office2d. Rules are checked in order against bot name + description (lowercase); first match wins; no match goes to the default floor. Descriptions here are fallbacks; cloud_grok.json bots[].desc wins when present.",
+ "min_pct": 2,
+ "default_floor": 4,
+ "rules": [
+  {"floor": 2, "words": ["job hunt", "cover letter", "application", "finds jobs", "finds fitting jobs"]},
+  {"floor": 4, "words": ["lead for", "project manager", "bot resources", "designs high-quality grok bots", "ops-planning"]},
+  {"floor": 3, "words": ["usage", "token", "benchmark", "model eval", "spark health"]},
+  {"floor": 1, "words": ["art", "creative", "asset", "librarian", "design idea"]}
+ ],
+ "desc": {
+  "Veil PM": "lead for Michael's Godot roguelite The Digital Veil",
+  "dr eggbot": "designs high-quality grok bots; bot resources",
+  "Token CEO": "spark and usage ops: token dashboard, grok usage, codex pace, model benchmarks",
+  "Zonk Bot": "creative partner and art assets for The Digital Veil",
+  "Job Hunt": "finds jobs, writes cover letters, submits approved applications",
+  "Model Evals": "benchmark local models",
+  "Veil Eng": "engineering lead: bugs and fixes",
+  "Veil Triage": "turn bug evidence into ranked bug tickets",
+  "Veil Assets": "librarian and review queue for art assets"
+ }}

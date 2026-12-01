@@ -1,0 +1,58 @@
+[
+  {
+    "id": "veil-pm",
+    "name": "Veil PM",
+    "shape": "sphere",
+    "color": "#4520A8",
+    "file": "veil-pm.glb"
+  },
+  {
+    "id": "token-ceo",
+    "name": "Token CEO",
+    "shape": "cube",
+    "color": "#1A38B8",
+    "file": "token-ceo.glb"
+  },
+  {
+    "id": "veil-assets",
+    "name": "Veil Assets",
+    "shape": "flower",
+    "color": "#B87820",
+    "file": "veil-assets.glb"
+  },
+  {
+    "id": "veil-triage",
+    "name": "Veil Triage",
+    "shape": "triangle",
+    "color": "#2A6E62",
+    "file": "veil-triage.glb"
+  },
+  {
+    "id": "dr-eggbot",
+    "name": "dr eggbot",
+    "shape": "egg",
+    "color": "#F4F2EE",
+    "file": "dr-eggbot.glb"
+  },
+  {
+    "id": "zonk-bot",
+    "name": "Zonk Bot",
+    "shape": "cloud",
+    "color": "#A83810",
+    "file": "zonk-bot.glb"
+  },
+  {
+    "id": "model-evals",
+    "name": "Model Evals",
+    "shape": "sparkle",
+    "color": "#1084FE",
+    "file": "model-evals.glb"
+  },
+  {
+    "id": "veil-eng",
+    "name": "Veil Eng",
+    "shape": "house",
+    "color": "#8E949C",
+    "file": "veil-eng.glb"
+  }
+]

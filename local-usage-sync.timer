@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh recorded local model usage every two minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=2min
+AccuracySec=5s
+Unit=local-usage-sync.service
+
+[Install]
+WantedBy=timers.target

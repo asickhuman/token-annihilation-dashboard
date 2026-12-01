@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "wedge",
+  "name": "Wedge",
+  "body": {
+    "path": "M50.0 15.62 L84.38 78.12 L15.62 78.12 Z"
+  },
+  "eyes": {
+    "x": 50,
+    "y": 55,
+    "spacing": 14,
+    "scale": 1.0
+  }
+}

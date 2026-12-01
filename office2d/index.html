@@ -1,0 +1,54 @@
+<!doctype html><html lang="en"><head><link rel="preload" href="/office2d/fonts/CourierPrime-Regular.ttf" as="font" type="font/ttf" crossorigin><link rel="preload" href="/office2d/fonts/CourierPrime-Italic.ttf" as="font" type="font/ttf" crossorigin><link rel="preload" href="/office2d/fonts/CourierPrime-Bold.ttf" as="font" type="font/ttf" crossorigin><link rel="preload" href="/office2d/fonts/Nunito-var.ttf" as="font" type="font/ttf" crossorigin><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>office · field notes</title>
+<style>
+@font-face{font-family:"Courier Prime";font-display:swap;src:url(/office2d/fonts/CourierPrime-Regular.ttf)}
+@font-face{font-family:"Courier Prime";font-style:italic;font-display:swap;src:url(/office2d/fonts/CourierPrime-Italic.ttf)}
+@font-face{font-family:"Courier Prime";font-weight:700;font-display:swap;src:url(/office2d/fonts/CourierPrime-Bold.ttf)}
+@font-face{font-family:"Nunito";font-weight:200 1000;font-display:swap;src:url(/office2d/fonts/Nunito-var.ttf)}
+:root{--paper:#f3ead8;--ink:#3a3128;--soft:#7a6c5c;--card:#fbf6ea;--line:#d9cbb2}
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:var(--paper);color:var(--ink);font-family:Nunito,"Arial Rounded MT Bold",ui-rounded,system-ui,sans-serif}
+#cv{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+#tags{position:fixed;inset:0;pointer-events:none}
+.tag{position:absolute;transform:translate(-50%,-100%);font-family:"Courier Prime","Courier New",monospace;font-weight:400;color:var(--ink);line-height:1.25;font-size:12px;white-space:nowrap;background:var(--card);border:1px solid var(--ink);border-radius:3px;padding:1px 6px 2px 14px;pointer-events:auto;cursor:pointer}
+.tag:before{content:"";position:absolute;left:4px;top:50%;width:6px;height:6px;margin-top:-3px;border-radius:50%;background:var(--pin,#e66);border:1px solid var(--ink)}
+.tag i{display:block;color:var(--soft);font-size:11px}
+#pill{position:fixed;top:10px;left:50%;transform:translateX(-50%);background:var(--card);border:1.5px solid var(--ink);border-radius:999px;padding:5px 16px;font-weight:800;font-size:14px;z-index:5;white-space:nowrap}
+.panel{position:fixed;top:54px;bottom:10px;width:270px;overflow:auto;z-index:4;display:flex;flex-direction:column;gap:10px}
+#left{left:10px}#right{right:10px}
+.card{background:var(--card);border:1.5px solid var(--ink);border-radius:12px;padding:10px 12px}
+.card h3{margin:0 0 6px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;font-family:"Courier Prime",monospace}
+.row{display:flex;align-items:center;gap:7px;font-size:13px;padding:3px 0;cursor:pointer}
+.dot{width:9px;height:9px;border-radius:50%;border:1px solid var(--ink);flex:none}
+.muted{color:var(--soft);font-style:italic;font-family:"Courier Prime",monospace;font-size:12px}
+.btn{font:inherit;font-weight:800;font-size:12px;background:#fff;border:1.5px solid var(--ink);border-radius:999px;padding:3px 10px;cursor:pointer}
+.tog{margin-left:auto;font-size:11px;border:1px solid var(--ink);border-radius:999px;padding:0 6px;opacity:.75}
+#log .row{cursor:default;align-items:flex-start}#log time{font-family:"Courier Prime",monospace;font-size:11px;color:var(--soft);flex:none}
+#tools{position:fixed;top:10px;right:10px;z-index:6;display:flex;gap:6px}
+#hint{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:9;display:none;max-width:90vw}
+body.clean .panel,body.clean #pill{display:none}
+#modeBtn,#infoBtn{min-width:34px}#infoBtn{display:none}
+body.mobile #infoBtn{display:inline-block}
+body.mobile #tools{left:8px;right:8px;justify-content:flex-end}
+body.mobile #pill{font-size:11px;top:44px;padding:4px 12px}
+body.mobile .tag{font-size:10px;padding:0 5px 1px 12px}body.mobile .tag i{display:none}
+body.mobile .panel{display:none}
+body.mobile.panels-open #left{display:flex;top:auto;bottom:0;left:0;right:0;width:auto;height:56vh;padding:10px;gap:8px;background:rgba(243,234,216,.97);border-top:1.5px solid var(--ink);border-radius:14px 14px 0 0}
+body.mobile.panels-open #left .card{flex:none}
+body.mobile .card{padding:8px 10px}
+</style></head><body>
+<canvas id="cv"></canvas><div id="tags"></div>
+<div id="pill">loading…</div>
+<div id="tools"><button class="btn" id="modeBtn">mobile</button><button class="btn" id="infoBtn">info</button><button class="btn" id="tourBtn">tour</button><button class="btn" id="cleanBtn">clean view</button></div>
+<div class="panel" id="left">
+ <div class="card"><h3>floors</h3><div id="floors"></div></div>
+ <div class="card"><h3>waiting on me</h3><div id="waiting"></div></div>
+ <div class="card"><h3>finished</h3><div id="finished"></div></div>
+ <div class="card"><h3>routines</h3><div id="routines"><div class="muted">nothing yet</div></div></div>
+</div>
+<div class="panel" id="right">
+ <div class="card" id="botcard"><h3>bot</h3><div class="muted">click a bot</div></div>
+ <div class="card"><h3>activity</h3><div id="log"><div class="muted">nothing yet</div></div></div>
+</div>
+<div class="card" id="hint"></div>
+<script src="/office2d/app.js"></script></body></html>

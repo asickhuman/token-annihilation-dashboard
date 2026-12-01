@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Office 3D · Token Annihilator</title>
+<style>
+  :root{
+    --bg:#eef0f3;
+    --ink:#242a33;
+    --muted:#6b7480;
+    --panel:rgba(19,23,31,.82);
+    --panel-2:rgba(19,23,31,.66);
+    --line:rgba(255,255,255,.10);
+    --green:#37d67a;
+    --orange:#ffab4a;
+    --red:#ff5b6e;
+    --gray:#9aa3af;
+    --accent:#8fb2ff;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    overflow:hidden;-webkit-font-smoothing:antialiased;
+  }
+  #stage{position:fixed;inset:0}
+  canvas{display:block;width:100%;height:100%;image-rendering:auto}
+
+  #labels{position:absolute;inset:0;pointer-events:none;z-index:6;overflow:hidden}
+  /* floating labels */
+  .bot-label{
+    position:absolute;left:0;top:0;z-index:6;pointer-events:none;white-space:nowrap;
+    font-size:12px;font-weight:700;color:#fff;background:rgba(20,24,32,.84);
+    padding:3px 9px;border-radius:999px;letter-spacing:.15px;
+    -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility;
+    box-shadow:0 6px 16px rgba(0,0,0,.25);border:1px solid rgba(255,255,255,.14);
+    transform:translate(-50%,-100%);transition:opacity .18s ease;will-change:transform,opacity;
+  }
+  .bot-label .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle}
+
+  /* generic panel */
+  .panel{
+    position:absolute;z-index:10;background:var(--panel);color:#eef2f8;
+    border:1px solid var(--line);border-radius:14px;backdrop-filter:blur(9px) saturate(1.1);
+    -webkit-backdrop-filter:blur(9px) saturate(1.1);box-shadow:0 14px 34px rgba(20,26,38,.28);
+  }
+
+  /* top pill */
+  #pill{top:16px;left:50%;transform:translateX(-50%);display:flex;gap:6px;padding:8px 10px}
+  .stat{display:flex;align-items:center;gap:7px;padding:6px 12px;border-radius:10px;background:rgba(255,255,255,.04)}
+  .stat b{font-size:15px;font-variant-numeric:tabular-nums}
+  .stat span{font-size:11px;color:#c7cfda;letter-spacing:.3px;text-transform:uppercase}
+  .pip{width:9px;height:9px;border-radius:50%}
+  .pip.g{background:var(--green);box-shadow:0 0 8px var(--green)}
+  .pip.o{background:var(--orange);box-shadow:0 0 8px var(--orange)}
+  .pip.r{background:var(--red);box-shadow:0 0 8px var(--red)}
+  .pip.s{background:var(--gray)}
+
+  /* brand */
+  #brand{top:16px;left:16px;padding:12px 14px;max-width:min(360px,72vw)}
+  #brand h1{margin:0;font-size:15px;letter-spacing:.3px}
+  #brand .sub{font-size:11.5px;color:#aeb7c4;margin-top:3px;line-height:1.4}
+  #brand a{color:var(--accent);text-decoration:none;font-weight:600}
+  #brand a:hover{text-decoration:underline}
+
+  /* floors */
+  #floors{left:16px;top:50%;transform:translateY(-50%);width:214px;padding:12px}
+  #floors h2,#right h2{margin:0 0 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:#9fb0c6}
+  .floor-btn{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:1px solid transparent;
+    background:rgba(255,255,255,.03);color:#e7ecf4;padding:9px 10px;border-radius:10px;margin-bottom:6px;cursor:pointer;font-size:13px}
+  .floor-btn:hover{background:rgba(255,255,255,.08)}
+  .floor-btn.on{background:linear-gradient(90deg,rgba(143,178,255,.22),rgba(143,178,255,.06));border-color:rgba(143,178,255,.5)}
+  .floor-btn .fl{font-size:10px;font-weight:800;color:#9fb0c6;min-width:26px}
+  .floor-btn .nm{flex:1}
+  .floor-btn .ct{font-size:11px;color:#aeb7c4;background:rgba(255,255,255,.08);border-radius:999px;padding:2px 8px}
+
+  /* right roster */
+  #right{right:16px;top:50%;transform:translateY(-50%);width:300px;max-height:min(74vh,620px);padding:14px;display:flex;flex-direction:column}
+  #right .head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px}
+  #right .head h2{margin:0;font-size:15px;color:#fff;text-transform:none;letter-spacing:.2px}
+  #right .head .cnt{font-size:12px;color:#aeb7c4}
+  #botList{overflow:auto;display:flex;flex-direction:column;gap:8px;padding-right:2px}
+  .bot-row{display:flex;align-items:center;gap:10px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06);
+    border-radius:11px;padding:9px 10px;cursor:pointer}
+  .bot-row:hover{background:rgba(255,255,255,.07)}
+  .bot-row.focused{border-color:rgba(143,178,255,.65);background:rgba(143,178,255,.14)}
+  .bot-row .ic{width:34px;height:34px;flex:none;display:grid;place-items:center;background:rgba(255,255,255,.05);border-radius:9px}
+  .bot-row .meta{min-width:0;flex:1}
+  .bot-row .nm{font-size:13.5px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bot-row .st{display:flex;align-items:center;gap:8px;margin-top:4px}
+  .chip{font-size:10px;font-weight:700;padding:2px 8px;border-radius:999px;letter-spacing:.3px;text-transform:uppercase}
+  .chip.working{background:rgba(55,214,122,.16);color:#8ff0b6}
+  .chip.waiting_user,.chip.waiting{background:rgba(255,171,74,.16);color:#ffd39a}
+  .chip.error{background:rgba(255,91,110,.16);color:#ffb3bd}
+  .chip.done{background:rgba(154,163,175,.16);color:#cfd6df}
+  .chip.idle{background:rgba(154,163,175,.12);color:#b9c1cc}
+  .bot-row .step{font-size:11px;color:#aeb7c4;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  /* activity */
+  #activity{left:16px;bottom:16px;width:300px;padding:12px}
+  #activity h2{margin:0 0 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:#9fb0c6}
+  #feed{display:flex;flex-direction:column;gap:5px;max-height:170px;overflow:auto}
+  .ev{font-size:12px;color:#dfe5ee;display:flex;gap:8px;align-items:baseline;line-height:1.35}
+  .ev time{color:#9fb0c6;font-variant-numeric:tabular-nums;flex:none}
+  .ev b{color:#fff;font-weight:700}
+
+  /* zoom */
+  #zoom{right:16px;bottom:16px;display:flex;gap:8px;padding:8px}
+  #zoom button{width:42px;height:42px;border-radius:10px;border:1px solid var(--line);background:rgba(255,255,255,.06);
+    color:#fff;font-size:20px;cursor:pointer;line-height:1}
+  #zoom button:hover{background:rgba(255,255,255,.14)}
+
+  /* hint — fades out after showControlsHint() adds .fade */
+  #hint{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:9;font-size:11.5px;color:#5c6673;
+    background:rgba(255,255,255,.55);padding:6px 12px;border-radius:999px;border:1px solid rgba(0,0,0,.06);
+    opacity:1;transition:opacity 1.4s ease;pointer-events:none;max-width:min(92vw,560px);text-align:center}
+  #hint.fade{opacity:0}
+
+  #focusChip{position:absolute;left:50%;top:18px;transform:translateX(-50%);z-index:10;
+    display:flex;align-items:center;gap:8px;padding:7px 12px 7px 10px;border-radius:999px;
+    background:rgba(20,24,32,.72);border:1px solid rgba(143,178,255,.45);color:#e8eef8;
+    font-size:12.5px;backdrop-filter:blur(8px);box-shadow:0 6px 24px rgba(0,0,0,.25);
+    pointer-events:none;max-width:min(92vw,420px)}
+  #focusChip.hide{display:none}
+  #focusChip .chip-dot{width:9px;height:9px;border-radius:50%;flex:none;box-shadow:0 0 8px currentColor}
+  #focusChip .chip-nm{font-weight:800;letter-spacing:.2px}
+  #focusChip .chip-st{color:#aeb7c4;text-transform:uppercase;font-size:10px;font-weight:700;letter-spacing:.5px}
+  #focusChip .chip-hint{color:#8b95a3;font-size:10.5px;margin-left:4px}
+
+  /* loader */
+  #loader{position:absolute;inset:0;z-index:30;display:grid;place-items:center;background:var(--bg);transition:opacity .5s ease}
+  #loader.hide{opacity:0;pointer-events:none}
+  #loader .box{text-align:center;color:#4a5563}
+  #loader .ring{width:42px;height:42px;border-radius:50%;border:3px solid rgba(0,0,0,.12);border-top-color:#8fb2ff;
+    margin:0 auto 12px;animation:spin 1s linear infinite}
+  #loader .msg{font-size:13px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+
+  .live{display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-size:10px;font-weight:800;
+    letter-spacing:.6px;text-transform:uppercase;color:#8ff0b6;background:rgba(55,214,122,.14);
+    border:1px solid rgba(55,214,122,.35);padding:2px 8px;border-radius:999px;vertical-align:middle}
+  .live i{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green);
+    animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .floor-btn .nm{display:flex;flex-direction:column;gap:4px;align-items:flex-start}
+  .floor-btn .dots{display:flex;gap:4px;flex-wrap:wrap;min-height:8px}
+  .floor-btn .fdot{width:8px;height:8px;border-radius:50%;display:inline-block;box-shadow:0 0 0 1px rgba(255,255,255,.15)}
+  #buckets{right:16px;bottom:72px;width:300px;padding:12px;display:flex;flex-direction:column;gap:10px;max-height:min(38vh,340px);overflow:auto}
+  #buckets h2{margin:0 0 6px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:#9fb0c6}
+  #buckets .bucket{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06);border-radius:10px;padding:8px}
+  #buckets .empty{font-size:11.5px;color:#8b95a3;padding:4px 2px}
+  #buckets .bot-row{padding:7px 8px}
+  #right{top:18%;transform:none;max-height:min(42vh,360px)}
+  @media (max-width:700px){
+    #buckets{max-height:none}
+  }
+
+  /* mobile */
+  @media (max-width:700px){
+    body{overflow:auto}
+    #stage{position:relative;height:45vh}
+    canvas{height:100%}
+    .panel{position:static;transform:none;width:auto!important;max-height:none;margin:10px 12px;border-radius:12px}
+    #pill{flex-wrap:wrap;justify-content:center}
+    #brand,#floors,#right,#activity,#zoom{margin-top:0}
+    #botList,#feed{max-height:none}
+    .floor-btn{display:inline-flex;width:auto;margin-right:6px}
+    #hint{position:static;display:block;text-align:center;margin:10px 12px}
+    .bot-label{font-size:10px}
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <div id="loader"><div class="box"><div class="ring"></div><div class="msg" id="loadMsg">Loading office…</div></div></div>
+    <div id="labels"></div>
+
+    <div id="brand" class="panel">
+      <h1>Office 3D · Token Annihilator <span class="live"><i></i>Live</span></h1>
+      <div class="sub"><a href="/office">Live status →</a> &nbsp;·&nbsp; <a href="/">Home</a></div>
+    </div>
+
+    <div id="pill" class="panel">
+      <div class="stat"><span class="pip g"></span><b id="c-working">0</b><span>working</span></div>
+      <div class="stat"><span class="pip o"></span><b id="c-waiting">0</b><span>waiting</span></div>
+      <div class="stat"><span class="pip r"></span><b id="c-errors">0</b><span>errors</span></div>
+      <div class="stat"><span class="pip s"></span><b id="c-resting">0</b><span>resting</span></div>
+    </div>
+
+    <aside id="floors" class="panel">
+      <h2>Floors</h2>
+      <div id="floorList"></div>
+    </aside>
+
+    <aside id="right" class="panel">
+      <div class="head"><h2 id="floorName">Leadership</h2><span class="cnt" id="floorCount">0 bots</span></div>
+      <div id="botList"></div>
+    </aside>
+
+    <section id="activity" class="panel">
+      <h2>Activity</h2>
+      <div id="feed"></div>
+    </section>
+
+    <aside id="buckets" class="panel">
+      <div class="bucket"><h2>Waiting</h2><div id="waitList"></div></div>
+      <div class="bucket"><h2>Finished</h2><div id="finList"></div></div>
+      <div class="bucket"><h2>Routines</h2><div id="routList"></div></div>
+    </aside>
+
+    <div id="zoom" class="panel">
+      <button id="zin" aria-label="Zoom in">+</button>
+      <button id="zout" aria-label="Zoom out">−</button>
+    </div>
+
+    <div id="focusChip" class="hide" aria-live="polite"></div>
+    <div id="hint">click a bot to focus · WASD pan (orbit when focused) · right-click / Esc releases</div>
+  </div>
+
+  <script src="/office3d/vendor/three.min.js"></script>
+  <script src="/office3d/vendor/OrbitControls.js"></script>
+  <script src="/office3d/vendor/GLTFLoader.js"></script>
+  <!-- Open Bot Avatar (MIT) — vendored; no CDN -->
+  <script src="/office3d/vendor/open-bot-avatar/open-bot-avatar.iife.js"></script>
+  <script src="/office3d/app.js" defer></script>
+</body>
+</html>

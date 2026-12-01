@@ -1,5 +1,43 @@
+# databases / bytecode
 *.db
 *.db-journal
 __pycache__/
 *.pyc
+*.pyo
+
+# backups and prior copies (keep on disk, do not commit)
+*.bak
 *.bak-*
+*.bak*
+*~
+*.before-*
+
+# logs, screenshots, lockfiles
+*.log
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.lock
+
+# runtime / local-usage output
+local-usage-*.json
+*status.json
+
+# secrets and local config
+config.json
+.env
+.env.*
+
+# office3d is served only as a redirect to /office2d; keep source, drop
+# generated/runtime/backup/large binary trees
+office3d.bak*/
+office3d/**/bak*/
+office3d/models_bak*/
+office3d/models/*.glb
+office3d/models/glb_backup*/
+office3d/tools/
+office3d/refs/
+office3d/_test_floor.html
+office3d-v8-ref.jpg
