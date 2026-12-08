@@ -4117,10 +4117,65 @@ def office2d_recent_payload(hours=168, limit=60):
     return {"items": items[:limit]}
 
 
+# ---- /office2d floor overrides (TC-30, Michael Dec 7 2026) ----
+# Michael can pin a bot to a floor (drag and drop, or the card picker). Stored in
+# office2d/floor-overrides.json keyed by bot id; an override wins over the roles.json
+# keyword rules. "auto" (or removing the key) goes back to the role rules.
+OFFICE2D_FLOOR_OVERRIDES = "floor-overrides.json"
+_office2d_overrides_lock = threading.Lock()
+
+
+def _office2d_bot_id(name):
+    return re.sub(r"\W+", "-", str(name).lower()).strip("-")
+
+
+def office2d_read_floor_overrides():
+    p = Path(__file__).resolve().parent / "office2d" / OFFICE2D_FLOOR_OVERRIDES
+    try:
+        d = json.loads(p.read_text())
+    except Exception:
+        return {}
+    ov = d.get("overrides") if isinstance(d, dict) else None
+    out = {}
+    if isinstance(ov, dict):
+        for k, v in ov.items():
+            try:
+                f = int(v)
+            except Exception:
+                continue
+            if f in (1, 2, 3, 4):
+                out[str(k)] = f
+    return out
+
+
+def office2d_write_floor_override(bot_id, floor):
+    """Set (floor 1-4) or clear (floor None) one bot's override; atomic replace."""
+    p = Path(__file__).resolve().parent / "office2d" / OFFICE2D_FLOOR_OVERRIDES
+    with _office2d_overrides_lock:
+        ov = office2d_read_floor_overrides()
+        if floor is None:
+            ov.pop(bot_id, None)
+        else:
+            ov[bot_id] = int(floor)
+        data = {"_doc": "Manual floor picks for /office2d (TC-30). Keyed by bot id; wins over roles.json keyword rules. Written by POST /office2d/floor-override.",
+                "overrides": dict(sorted(ov.items())),
+                "updated": datetime.now(ZoneInfo("America/New_York")).isoformat(timespec="seconds")}
+        tmp = p.with_name(".%s.tmp-%d" % (p.name, os.getpid()))
+        with open(tmp, "w") as fh:
+            json.dump(data, fh, indent=1)
+            fh.write("\n")
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, p)
+        return ov
+
+
 def office2d_roster_payload():
-    """Active bots for /office2d: this week's Grok per-bot share >= min_pct (from cloud_grok.json,
-    written by the Grok dashboard routine) plus any bot with a live office status event.
-    Floor comes from keyword rules in office2d/roles.json. No model calls."""
+    """Active bots for /office2d (TC-30): the fixed active list in office2d/roles.json "active"
+    (always shown, whatever this week's Grok share is) plus any other bot with this week's Grok
+    share >= min_pct (from cloud_grok.json, written by the Grok dashboard routine) or a live office
+    status event. Roles.json "exclude" names (deleted/retired bots) never appear.
+    Floor: manual override from office2d/floor-overrides.json if set, else keyword rules in
+    roles.json. No model calls."""
     base = Path(__file__).resolve().parent
     try:
         roles = json.loads((base / "office2d" / "roles.json").read_text())
@@ -4134,7 +4189,7 @@ def office2d_roster_payload():
         g = json.loads((Path.home() / ".token-annihilator" / "cloud_grok.json").read_text())
     except Exception:
         g = {}
-    active = {}
+    grok = {}
     for b in g.get("bots") or []:
         name = str(b.get("name") or "").strip()
         if not name:
@@ -4142,23 +4197,46 @@ def office2d_roster_payload():
         if b.get("desc"):
             descs[name] = str(b["desc"])
         try:
-            pct = float(b.get("pct") or 0)
+            grok[name] = float(b.get("pct") or 0)
         except Exception:
-            pct = 0.0
+            grok[name] = 0.0
+    active = {}
+    fixed = []
+    avatars = {}
+    for a in roles.get("active") or []:
+        name = str((a.get("name") if isinstance(a, dict) else a) or "").strip()
+        if not name:
+            continue
+        fixed.append(name)
+        if isinstance(a, dict) and a.get("shape") and a.get("color"):
+            avatars[name] = (str(a["shape"]), str(a["color"]))
+        active[name] = {"pct": grok.get(name), "why": "active"}
+    excluded = {str(x).strip().lower() for x in (roles.get("exclude") or [])}
+    for name, pct in grok.items():
         if pct >= min_pct:
-            active[name] = {"pct": pct, "why": "grok"}
+            active.setdefault(name, {"pct": pct, "why": "grok"})
     for name in office_latest().keys():
-        active.setdefault(name, {"pct": None, "why": "status"})
+        active.setdefault(name, {"pct": grok.get(name), "why": "status"})
+    for name in list(active):
+        if name.lower() in excluded and name not in fixed:
+            del active[name]
     def floor_for(name):
         text = (name + " " + descs.get(name, "")).lower()
         for r in rules:
             if any(w in text for w in r.get("words") or []):
                 return int(r.get("floor") or dflt)
         return dflt
+    overrides = office2d_read_floor_overrides()
     out = []
     for name, info in sorted(active.items(), key=lambda kv: -(kv[1]["pct"] or 0)):
-        out.append({"name": name, "floor": floor_for(name), "id": re.sub(r"\W+", "-", name.lower()).strip("-"),
-                    "pct": info["pct"], "why": info["why"]})
+        bid = _office2d_bot_id(name)
+        auto = floor_for(name)
+        ov = overrides.get(bid)
+        row = {"name": name, "floor": ov if ov else auto, "auto_floor": auto, "override": ov,
+               "id": bid, "pct": info["pct"], "why": info["why"]}
+        if name in avatars:
+            row["shape"], row["color"] = avatars[name]
+        out.append(row)
     return {"updated": g.get("updated"), "min_pct": min_pct, "bots": out}
 
 
@@ -4369,6 +4447,30 @@ class Dash(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = (self.path or "/").split("?", 1)[0]
+        if path == "/office2d/floor-override":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 4096:
+                    self._send(413, json.dumps({"error": "body too large"}), "application/json; charset=utf-8"); return
+                payload = self._read_json_body()
+                if not isinstance(payload, dict):
+                    raise ValueError("expected a JSON object")
+                bid = str(payload.get("id") or "").strip()
+                known = {b["id"] for b in office2d_roster_payload().get("bots") or []}
+                if bid not in known:
+                    raise ValueError("unknown bot id")
+                fl = payload.get("floor", "missing")
+                if isinstance(fl, str) and fl.strip().lower() == "auto":
+                    fl = None
+                elif isinstance(fl, bool) or not isinstance(fl, int) or fl not in (1, 2, 3, 4):
+                    raise ValueError("floor must be 1, 2, 3, 4 or 'auto'")
+                office2d_write_floor_override(bid, fl)
+                self._send(200, json.dumps(office2d_roster_payload()), "application/json; charset=utf-8")
+            except ValueError as e:
+                self._send(400, json.dumps({"error": str(e)}), "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}), "application/json; charset=utf-8")
+            return
         if path == "/office/status":
             try:
                 payload = self._read_json_body()
@@ -4541,7 +4643,7 @@ class Dash(http.server.BaseHTTPRequestHandler):
             root = (Path(__file__).resolve().parent / "office2d").resolve()
             rel = path[len("/office2d"):].lstrip("/") or "index.html"
             fp = (root / rel).resolve()
-            if ".." in rel.split("/") or not fp.is_relative_to(root) or ".bak" in fp.name or not fp.is_file():
+            if ".." in rel.split("/") or not fp.is_relative_to(root) or ".bak" in fp.name or fp.name.startswith(".") or not fp.is_file():
                 self._send(404, b"not found", "text/plain; charset=utf-8"); return
             ctype = {".html":"text/html; charset=utf-8",".js":"application/javascript; charset=utf-8",".ttf":"font/ttf",".css":"text/css"}.get(fp.suffix.lower(), "application/octet-stream")
             b = fp.read_bytes()
