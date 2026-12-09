@@ -1871,6 +1871,7 @@ LOCAL_SOURCES = (
     "opencode-local",
     "tensorfold-direct",
     "metrics-direct",
+    "comfyui-direct",  # TC-34: ComfyUI renders on the Spark (comfyui_usage.py)
 )
 LOCAL_SOURCE_SQL = "source IN (%s)" % ",".join("'%s'" % s for s in LOCAL_SOURCES)
 
