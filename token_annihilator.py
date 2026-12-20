@@ -2027,6 +2027,11 @@ _AGY_MODEL_RE = re.compile(
 )
 _gemini_ev_lock = threading.Lock()
 _gemini_ev_cache = {"sig": None, "ts": 0.0, "events": []}
+# TC-47: one rebuild at a time; other requests get the last good events instead of each
+# rescanning every agy conversation DB (~10 s) and stalling + CLOUD / /cloud.
+_gemini_ev_build_lock = threading.Lock()
+_gemini_ev_checked = {"ts": 0.0}
+GEMINI_EV_RECHECK_S = 5.0
 
 
 def _agy_varint(data, i):
@@ -2149,6 +2154,9 @@ def _agy_model_from_db(dbp):
 
 def _gemini_events():
     """All per-step Gemini/agy token events from both account conversation dirs."""
+    # TC-47: the dir signature itself stats ~2,500 files; re-check it at most every 5 s.
+    if _gemini_ev_cache["sig"] is not None and (time.time() - _gemini_ev_checked["ts"]) < GEMINI_EV_RECHECK_S:
+        return _gemini_ev_cache["events"]
     sig_parts = []
     for folder, _acct in AGY_CONV_DIRS:
         try:
@@ -2172,8 +2180,33 @@ def _gemini_events():
     now = time.time()
     with _gemini_ev_lock:
         cache = _gemini_ev_cache
-        if cache["sig"] is not None and cache["sig"] == sig and (now - cache["ts"]) < 30:
+        # TC-47: reuse while the files are unchanged (was: also expire after 30 s, forcing a ~10 s rescan).
+        if cache["sig"] is not None and cache["sig"] == sig:
+            _gemini_ev_checked["ts"] = now
             return cache["events"]
+    if _gemini_ev_cache["sig"] is not None:
+        # Files changed: refresh in the background, answer now with the last good events.
+        if _gemini_ev_build_lock.acquire(blocking=False):
+            def _bg():
+                try:
+                    _gemini_events_rebuild(sig, now)
+                except Exception as e:
+                    print("gemini events refresh error:", e, file=sys.stderr)
+                finally:
+                    _gemini_ev_build_lock.release()
+            threading.Thread(target=_bg, daemon=True).start()
+        return _gemini_ev_cache["events"]
+    _gemini_ev_build_lock.acquire()  # cold start: wait for the first build
+    try:
+        with _gemini_ev_lock:
+            if _gemini_ev_cache["sig"] is not None and _gemini_ev_cache["sig"] == sig:
+                return _gemini_ev_cache["events"]
+        return _gemini_events_rebuild(sig, now)
+    finally:
+        _gemini_ev_build_lock.release()
+
+
+def _gemini_events_rebuild(sig, now):
     events = []
     for folder, acct in AGY_CONV_DIRS:
         try:
@@ -2210,6 +2243,7 @@ def _gemini_events():
         _gemini_ev_cache["sig"] = sig
         _gemini_ev_cache["ts"] = now
         _gemini_ev_cache["events"] = events
+    _gemini_ev_checked["ts"] = time.time()
     return events
 
 
@@ -2990,10 +3024,10 @@ rect.day:hover{{stroke:#e8ffe8;stroke-width:1.2}}
 <div class="panel body">
   <h2>Body count</h2>
   <div class=grid>
-    <div class=card><div class=lbl>Tokens annihilated</div><div class="big dseg seg" data-val="{fmt(tot)}" data-ghost="{ghost_digits(fmt(tot))}">{fmt(tot)}</div></div>
-    <div class=card><div class=lbl>Prompts devoured (input)</div><div class="big dseg seg" data-val="{fmt(tin)}" data-ghost="{ghost_digits(fmt(tin))}">{fmt(tin)}</div></div>
-    <div class=card><div class=lbl>Words unleashed (output)</div><div class="big dseg seg" data-val="{fmt(tout)}" data-ghost="{ghost_digits(fmt(tout))}">{fmt(tout)}</div></div>
-    <div class=card><div class=lbl>Requests vanquished</div><div class="big dseg seg" data-val="{fmt(nreq)}" data-ghost="{ghost_digits(fmt(nreq))}">{fmt(nreq)}</div></div>
+    <div class=card><div class=lbl>Tokens annihilated</div><div class="big dseg seg" id=body-tot data-val="{fmt(tot)}" data-ghost="{ghost_digits(fmt(tot))}">{fmt(tot)}</div></div>
+    <div class=card><div class=lbl>Prompts devoured (input)</div><div class="big dseg seg" id=body-in data-val="{fmt(tin)}" data-ghost="{ghost_digits(fmt(tin))}">{fmt(tin)}</div></div>
+    <div class=card><div class=lbl>Words unleashed (output)</div><div class="big dseg seg" id=body-out data-val="{fmt(tout)}" data-ghost="{ghost_digits(fmt(tout))}">{fmt(tout)}</div></div>
+    <div class=card><div class=lbl>Requests vanquished</div><div class="big dseg seg" id=body-nreq data-val="{fmt(nreq)}" data-ghost="{ghost_digits(fmt(nreq))}">{fmt(nreq)}</div></div>
     <div class="card speed">
       <div class=lbl id=speed-lbl>Annihilation speed (avg · ALL)</div>
       <div class=speed-row>
@@ -3058,6 +3092,14 @@ function fmt(n){{return String(Math.trunc(n||0)).replace(/\\B(?=(\\d{{3}})+(?!\\
 function applyHero(d){{
   var lbl=$('hero-lbl'); if(lbl) lbl.textContent=d.hero_label;
   setDseg($('hero-odo'), d.tot_fmt);
+  // TC-47: Body count follows the selected range and the + CLOUD toggle (was frozen at lifetime local).
+  setDseg($('body-tot'), d.tot_fmt);
+  var cl=d.cloud ? (d.cloud_tot||0) : 0;
+  setDseg($('body-in'), fmt((d.tin||0)+cl));
+  setDseg($('body-out'), fmt(d.tout));
+  setDseg($('body-nreq'), fmt(d.nreq));
+  var bl=$('body-in'); if(bl&&bl.previousElementSibling){{ if(!bl.hasAttribute('data-lbl0')) bl.setAttribute('data-lbl0', bl.previousElementSibling.textContent); bl.previousElementSibling.textContent=cl ? bl.getAttribute('data-lbl0')+' + cloud' : bl.getAttribute('data-lbl0'); }}
+  document.querySelectorAll('.wl-row .wl').forEach(function(w){{ var t=w.textContent.trim(); if(t==='LOCAL ONLY'||t==='LOCAL + CLOUD') w.textContent=d.cloud?'LOCAL + CLOUD':'LOCAL ONLY'; }});
   var delta=$('range-delta');
   if(delta){{
     if(d.delta){{
@@ -3101,11 +3143,13 @@ var CKEY='tad-cloud';
 var cloudOn=localStorage.getItem(CKEY)==='1';
 var curRange=active;
 function paintCloud(){{ var b=$('cloud-tog'); if(!b) return; b.classList.toggle('on', cloudOn); b.setAttribute('aria-pressed', cloudOn?'true':'false'); }}
+var loadSeq=0;
 function loadRange(range, save){{
   curRange=range; pollSpeed();
+  var mySeq=++loadSeq;
   fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''))
     .then(function(r){{ if(!r.ok) throw new Error('bad'); return r.json(); }})
-    .then(function(d){{ applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
+    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
     .catch(function(e){{ console.warn('range fetch failed', e); }});
 }}
 document.querySelectorAll('.rtab[data-range]').forEach(function(b){{
@@ -3512,10 +3556,10 @@ body{{padding:calc(16px + var(--safe-t)) calc(14px + var(--safe-r)) calc(22px + 
         </div>
       </div>
     </div>
-    <div class=card><div class=lbl>Tokens annihilated</div><div class="big dseg seg" data-val="{fmt(tot)}" data-ghost="{ghost_digits(fmt(tot))}">{fmt(tot)}</div></div>
-    <div class=card><div class=lbl>Prompts (input)</div><div class="big dseg seg" data-val="{fmt(tin)}" data-ghost="{ghost_digits(fmt(tin))}">{fmt(tin)}</div></div>
-    <div class=card><div class=lbl>Words (output)</div><div class="big dseg seg" data-val="{fmt(tout)}" data-ghost="{ghost_digits(fmt(tout))}">{fmt(tout)}</div></div>
-    <div class=card><div class=lbl>Requests</div><div class="big dseg seg" data-val="{fmt(nreq)}" data-ghost="{ghost_digits(fmt(nreq))}">{fmt(nreq)}</div></div>
+    <div class=card><div class=lbl>Tokens annihilated</div><div class="big dseg seg" id=body-tot data-val="{fmt(tot)}" data-ghost="{ghost_digits(fmt(tot))}">{fmt(tot)}</div></div>
+    <div class=card><div class=lbl>Prompts (input)</div><div class="big dseg seg" id=body-in data-val="{fmt(tin)}" data-ghost="{ghost_digits(fmt(tin))}">{fmt(tin)}</div></div>
+    <div class=card><div class=lbl>Words (output)</div><div class="big dseg seg" id=body-out data-val="{fmt(tout)}" data-ghost="{ghost_digits(fmt(tout))}">{fmt(tout)}</div></div>
+    <div class=card><div class=lbl>Requests</div><div class="big dseg seg" id=body-nreq data-val="{fmt(nreq)}" data-ghost="{ghost_digits(fmt(nreq))}">{fmt(nreq)}</div></div>
   </div>
 </div>
 
@@ -3594,6 +3638,14 @@ function fmt(n){{return String(Math.trunc(n||0)).replace(/\\B(?=(\\d{{3}})+(?!\\
 function applyHero(d){{
   var lbl=$('hero-lbl'); if(lbl) lbl.textContent=d.hero_label;
   setDseg($('hero-odo'), d.tot_fmt);
+  // TC-47: Body count follows the selected range and the + CLOUD toggle (was frozen at lifetime local).
+  setDseg($('body-tot'), d.tot_fmt);
+  var cl=d.cloud ? (d.cloud_tot||0) : 0;
+  setDseg($('body-in'), fmt((d.tin||0)+cl));
+  setDseg($('body-out'), fmt(d.tout));
+  setDseg($('body-nreq'), fmt(d.nreq));
+  var bl=$('body-in'); if(bl&&bl.previousElementSibling){{ if(!bl.hasAttribute('data-lbl0')) bl.setAttribute('data-lbl0', bl.previousElementSibling.textContent); bl.previousElementSibling.textContent=cl ? bl.getAttribute('data-lbl0')+' + cloud' : bl.getAttribute('data-lbl0'); }}
+  document.querySelectorAll('.wl-row .wl').forEach(function(w){{ var t=w.textContent.trim(); if(t==='LOCAL ONLY'||t==='LOCAL + CLOUD') w.textContent=d.cloud?'LOCAL + CLOUD':'LOCAL ONLY'; }});
   var delta=$('range-delta');
   if(delta){{
     if(d.delta){{
@@ -3639,11 +3691,13 @@ var CKEY='tad-cloud';
 var cloudOn=localStorage.getItem(CKEY)==='1';
 var curRange=active;
 function paintCloud(){{ var b=$('cloud-tog'); if(!b) return; b.classList.toggle('on', cloudOn); b.setAttribute('aria-pressed', cloudOn?'true':'false'); }}
+var loadSeq=0;
 function loadRange(range, save){{
   curRange=range; pollSpeed();
+  var mySeq=++loadSeq;
   fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''))
     .then(function(r){{ if(!r.ok) throw new Error('bad'); return r.json(); }})
-    .then(function(d){{ applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
+    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
     .catch(function(e){{ console.warn('range fetch failed', e); }});
 }}
 document.querySelectorAll('.rtab[data-range]').forEach(function(b){{
