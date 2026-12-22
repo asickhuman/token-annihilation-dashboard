@@ -119,7 +119,7 @@ def spark_temp_lights():
     ]
 
 
-JOBS_LOG_DIR = os.path.expanduser("~/obsidian-vault/output/jobs")
+JOBS_LOG_DIR = os.path.expanduser("~/obsidian-vault/AI/output/jobs")
 HERMES_INBOX = os.path.expanduser("~/hermes-inbox")
 JOBS_CACHE_SEC = 15
 _jobs_cache = {"t": 0.0, "data": None}
@@ -4165,7 +4165,7 @@ def _codex_daily_deltas(days):
 def office2d_recent_payload(hours=168, limit=60):
     """Recent finished work for /office2d idle replays, from vault files already written
     by Spark jobs and ops notes (mtime + first heading). No model calls."""
-    vault = Path.home() / "obsidian-vault" / "output"
+    vault = Path.home() / "obsidian-vault" / "AI/output"
     cutoff = time.time() - hours * 3600
     items = []
     def owner(kind, name):
