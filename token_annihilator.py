@@ -2573,13 +2573,37 @@ def devastation_day_rows(q, where_clause, n=5):
 def months_join(m):
     return "".join(m)
 
+RETIRED_QUIET_S = 30 * 86400  # TC-53 (Michael Dec 22, 2026): contender models quiet 30+ days roll into one entry
+RETIRED_LABEL = "Retired Models (not a real model)"
+
+def rollup_retired_contenders(rest, now=None):
+    """rest: contender rows (name, nreq, tokens, last_seen) ranked #4+. Rows whose overall last_seen
+    (MAX(ts) across all time) is >= 30 days ago are merged into one RETIRED_LABEL entry placed by its
+    summed tokens, listed last; active rows keep their original rank. Returns [(rank, name, nreq, tokens, retired_count)]."""
+    now = time.time() if now is None else now
+    live, quiet = [], []
+    for i, row in enumerate(rest):
+        m, n, t = row[0], row[1], row[2]
+        last = row[3] if len(row) > 3 else None
+        if last is not None and (now - float(last)) >= RETIRED_QUIET_S:
+            quiet.append((m, int(n or 0), int(t or 0)))
+        else:
+            live.append((i + 4, m, int(n or 0), int(t or 0), 0))
+    if not quiet:
+        return live
+    rt = sum(t for _, _, t in quiet)
+    rn = sum(n for _, n, _ in quiet)
+    # Last entry, so the slot-4 default stays the top active contender (#4).
+    live.append(("retired", RETIRED_LABEL, rn, rt, len(quiet)))
+    return live
+
 def page():
     c = db(); q = lambda s, *a: c.execute(s, a).fetchall()
     P = LOCAL_SOURCE_SQL
     tin, tout, nreq = q(f"SELECT COALESCE(SUM(input_tokens),0),COALESCE(SUM(output_tokens),0),SUM(COALESCE(request_count,1)) FROM requests WHERE {P}")[0]
     tps = q(f"SELECT SUM(output_tokens)/SUM({SPEED_SEC}) FROM requests WHERE {P} AND {SPEED_SEC}>0 AND output_tokens>0")[0][0]
     days = devastation_day_rows(q, P, 5)
-    models = q(f"SELECT CASE WHEN model='Qwen3.8-Flash-Next' OR lower(model)='qwen3.8-flash-next-fp4' THEN 'Qwen3.8 Flash FP4 (TensorFold)' WHEN lower(model)='qwen3.8-flash-next-iq3_s' THEN 'Qwen3.8 Flash IQ3_S (Strata)' ELSE COALESCE(model,'?') END, SUM(COALESCE(request_count,1)), SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) t FROM requests WHERE {P} GROUP BY 1 ORDER BY t DESC LIMIT 40")
+    models = q(f"SELECT CASE WHEN model='Qwen3.8-Flash-Next' OR lower(model)='qwen3.8-flash-next-fp4' THEN 'Qwen3.8 Flash FP4 (TensorFold)' WHEN lower(model)='qwen3.8-flash-next-iq3_s' THEN 'Qwen3.8 Flash IQ3_S (Strata)' ELSE COALESCE(model,'?') END, SUM(COALESCE(request_count,1)), SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) t, MAX(ts) FROM requests WHERE {P} GROUP BY 1 ORDER BY t DESC LIMIT 40")
     cal = calendar(c); c.close()
     try: prices = json.load(open(PRICES))["models"]
     except Exception: prices = []
@@ -2612,31 +2636,33 @@ def page():
     dayrows = "".join(dayrows) or (
         "<tr><td colspan=4 class=muted>The silence before the storm. Point a client at port %d and let the carnage begin.</td></tr>" % PROXY_PORT
     )
-    _tot = sum(t or 0 for _, _, t in models) or 1
+    _tot = sum(r[2] or 0 for r in models) or 1  # rows carry MAX(ts) as 4th column (TC-53)
     # OpenCode → Spark local usage as a Hall of Fame entry (same card style).
     # Tokens already flow through the proxy; do not inflate _tot.
     # Attribution by serving model: OpenCode's local Flash calls already sit in the proxy model rows.
     _medal = {0: "#1 legend", 1: "#2 champion", 2: "#3 master"}
-    top3 = models[:3]
+    top3 = [tuple(r[:3]) for r in models[:3]]
     rest = models[3:]
     modrows = "".join(
         hof_card_html(_medal.get(i, "#%d" % (i + 1)), m, t or 0, n, 100 * (t or 0) / _tot)
         for i, (m, n, t) in enumerate(top3)
     ) or "<div class=card><div class=muted>No champions yet. The arena awaits.</div></div>"
-    if rest:
-        m0, n0, t0 = rest[0]
+    contenders = rollup_retired_contenders(rest)  # TC-53: 30-day quiet models -> Retired Models (not a real model)
+    if contenders:
+        _, m0, n0, t0, _ = contenders[0]
         opts = []
-        for i, (m, n, t) in enumerate(rest):
-            rank = i + 4
+        for i, (rank, m, n, t, rc) in enumerate(contenders):
+            label = html.escape(m) if rc else "#%s %s" % (rank, html.escape(m))
+            title = (" title='%d models quiet 30+ days'" % rc) if rc else ""
             opts.append(
-                '<option value="%d"%s>#%d %s</option>'
-                % (rank, " selected" if i == 0 else "", rank, html.escape(m))
+                '<option value="%s"%s%s>%s</option>'
+                % (rank, " selected" if i == 0 else "", title, label)
             )
         hof_extras_json = html.escape(json.dumps([
-            {"rank": i + 4, "name": m, "tokens": int(t or 0), "nreq": int(n or 0),
+            {"rank": rank, "name": m, "tokens": int(t or 0), "nreq": int(n or 0),
              "pct": round(100 * (t or 0) / _tot, 0),
              "tokens_fmt": fmt(t), "nreq_fmt": fmt(n), "ghost": ghost_digits(fmt(t))}
-            for i, (m, n, t) in enumerate(rest)
+            for rank, m, n, t, rc in contenders
         ]), quote=True)
         slot4_html = (
             "<div class='card hof hof-pick' id='hof-slot4' data-hof-extras='%s'>"
