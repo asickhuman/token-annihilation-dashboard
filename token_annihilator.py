@@ -1324,7 +1324,7 @@ def _opencode_bucket(model_id, provider_id):
     """Classify OpenCode session: local spark, deepseek-cloud, or other-opencode-cloud."""
     mid = (model_id or "").lower()
     pid = (provider_id or "").lower()
-    if pid in ("spark-local", "spark-ollama") or mid.startswith("qwen") or "ollama" in pid:
+    if pid in ("spark-local", "spark-ollama", "spark-fp4") or pid.startswith("spark-") or mid.startswith("qwen") or "ollama" in pid:
         return "local"
     if "deepseek" in mid:
         return "deepseek"
@@ -1365,6 +1365,22 @@ def _opencode_range_bounds_ms(range_key="all"):
     return key, None, None
 
 
+_opencode_all_lock = threading.Lock()
+_opencode_all_cache = {}  # buckets -> (sig, result_dict)
+
+def _opencode_db_sig(path):
+    try:
+        st = os.stat(path)
+        sig = [st.st_mtime_ns, int(st.st_size)]
+    except OSError:
+        return None
+    try:
+        wst = os.stat(path + "-wal")
+        sig.extend([wst.st_mtime_ns, int(wst.st_size)])
+    except OSError:
+        sig.extend([0, 0])
+    return tuple(sig)
+
 def _opencode_agg(range_key="all", bucket="deepseek"):
     """Sum tokens/sessions from opencode.db for a bucket. No credentials touched."""
     import sqlite3
@@ -1375,8 +1391,17 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
         empty["note"] = "missing ~/.local/share/opencode/opencode.db"
         return empty
     key, start_ms, end_ms = _opencode_range_bounds_ms(range_key)
+    buckets = (bucket,) if isinstance(bucket, str) else tuple(bucket)
+    db_sig = None
+    if start_ms is None:
+        db_sig = _opencode_db_sig(path)
+        if db_sig is not None:
+            with _opencode_all_lock:
+                hit = _opencode_all_cache.get(buckets)
+                if hit and hit[0] == db_sig:
+                    return dict(hit[1])
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=10)
         try:
             # Per-response attribution: the model that actually served each assistant message.
             q = ("SELECT session_id,json_extract(data,'$.model'),"
@@ -1398,7 +1423,6 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
     other_tot = 0
     cost = 0.0
     by_model = {}
-    buckets = (bucket,) if isinstance(bucket, str) else tuple(bucket)
     for sid, raw, a, b, c, cst in rows:
         mid, pid = _opencode_model_parts(raw)
         bk = _opencode_bucket(mid, pid)
@@ -1416,11 +1440,15 @@ def _opencode_agg(range_key="all", bucket="deepseek"):
             pass
         by_model[mid or "?"] = by_model.get(mid or "?", 0) + a + b + c
     top = max(by_model.items(), key=lambda kv: kv[1])[0] if by_model else "—"
-    return {
+    res = {
         "ok": True, "tin": tin, "tout": tout, "treas": treas,
         "tot": tin + tout + treas, "n": len(sessions), "msgs": msgs, "other_tot": other_tot, "cost": cost,
         "top_model": top, "note": "", "range_key": key,
     }
+    if start_ms is None and db_sig is not None:
+        with _opencode_all_lock:
+            _opencode_all_cache[buckets] = (db_sig, res)
+    return dict(res)
 
 
 OPENCODE_CLOUD_BUCKETS = ("deepseek", "opencode-other")
@@ -1947,12 +1975,37 @@ def _codex_tokens_window(start_ts, end_ts):
         pass
     return int(total)
 
+_grok_seg_lock = threading.Lock()
+_grok_seg_cache = {"sig": None, "segs": []}
+
 def _grok_usage_segments():
-    """Grok usage as (start_ts, end_ts, pct) segments rebuilt from cloud_snapshots.jsonl.
-    Each refresh of cloud_grok.json is one point; the pct gained between points is spread
-    evenly over that interval. A new reset date means a new week: usage counts from the
-    old reset time. Pre-reset usage after the last pre-reset refresh is unknown (not counted)."""
+    """Grok usage as (start_ts, end_ts, pct) segments rebuilt from cloud_snapshots.jsonl
+    plus the live cloud_grok.json (so updates appear immediately without waiting for the
+    120 s snapshot loop). Cached by file mtime+size."""
+    sig_parts = []
+    for p in (CLOUD_SNAP_JSONL, GROK_CLOUD_JSON):
+        try:
+            st = os.stat(p)
+            sig_parts.append((st.st_mtime_ns, int(st.st_size)))
+        except OSError:
+            sig_parts.append((0, 0))
+    sig = tuple(sig_parts)
+    with _grok_seg_lock:
+        if _grok_seg_cache["sig"] == sig:
+            return _grok_seg_cache["segs"]
     pts = {}
+    def _add_grok(g):
+        if not isinstance(g, dict):
+            return
+        u = g.get("updated"); pct = g.get("used_pct")
+        if not u or pct is None or u in pts:
+            return
+        try:
+            t = datetime.fromisoformat(u).timestamp()
+            pf = float(pct)
+        except Exception:
+            return
+        pts[u] = (t, pf, str(g.get("resets") or ""))
     try:
         with open(CLOUD_SNAP_JSONL) as f:
             for line in f:
@@ -1960,16 +2013,14 @@ def _grok_usage_segments():
                     g = (json.loads(line).get("grok") or {})
                 except Exception:
                     continue
-                u = g.get("updated"); pct = g.get("used_pct")
-                if not u or pct is None or u in pts:
-                    continue
-                try:
-                    t = datetime.fromisoformat(u).timestamp()
-                except Exception:
-                    continue
-                pts[u] = (t, float(pct), str(g.get("resets") or ""))
+                _add_grok(g)
     except Exception:
-        return []
+        pass
+    try:
+        with open(GROK_CLOUD_JSON) as f:
+            _add_grok(json.load(f))
+    except Exception:
+        pass
     def _reset_ts(label, year):
         try:
             txt = label.replace(" ET", "").strip()
@@ -1993,6 +2044,9 @@ def _grok_usage_segments():
         elif pct > prev[1]:
             segs.append((prev[0], t, pct - prev[1]))
         prev = (t, pct, rs)
+    with _grok_seg_lock:
+        _grok_seg_cache["sig"] = sig
+        _grok_seg_cache["segs"] = segs
     return segs
 
 def grok_tokens_window(s_ts=None, e_ts=None):
@@ -2031,6 +2085,7 @@ _gemini_ev_cache = {"sig": None, "ts": 0.0, "events": []}
 # rescanning every agy conversation DB (~10 s) and stalling + CLOUD / /cloud.
 _gemini_ev_build_lock = threading.Lock()
 _gemini_ev_checked = {"ts": 0.0}
+_gemini_db_cache = {}  # dbp -> (fsig, [events]); guarded by _gemini_ev_build_lock
 GEMINI_EV_RECHECK_S = 5.0
 
 
@@ -2114,22 +2169,18 @@ def _agy_usage_from_metadata(meta):
     return ts, usage
 
 
-def _agy_model_from_db(dbp):
-    """Best-effort model id from gen_metadata text; never reads auth files."""
+def _agy_model_from_con(con):
+    """Best-effort model id from an open conversation sqlite connection."""
     counts = {}
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True)
-        try:
-            for (blob,) in con.execute("SELECT data FROM gen_metadata"):
-                if not blob:
+        for (blob,) in con.execute("SELECT data FROM gen_metadata"):
+            if not blob:
+                continue
+            for m in _AGY_MODEL_RE.findall(blob[:65536]):
+                s = m.decode("ascii", "replace")
+                if "http" in s or len(s) < 6:
                     continue
-                for m in _AGY_MODEL_RE.findall(blob[:65536]):
-                    s = m.decode("ascii", "replace")
-                    if "http" in s or len(s) < 6:
-                        continue
-                    counts[s] = counts.get(s, 0) + 1
-        finally:
-            con.close()
+                counts[s] = counts.get(s, 0) + 1
     except Exception:
         return ""
     if not counts:
@@ -2152,13 +2203,26 @@ def _agy_model_from_db(dbp):
     return max(counts, key=_rank)
 
 
+def _agy_model_from_db(dbp):
+    """Best-effort model id from gen_metadata text; never reads auth files."""
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True, timeout=5)
+        try:
+            return _agy_model_from_con(con)
+        finally:
+            con.close()
+    except Exception:
+        return ""
+
+
 def _gemini_events():
     """All per-step Gemini/agy token events from both account conversation dirs."""
     # TC-47: the dir signature itself stats ~2,500 files; re-check it at most every 5 s.
     if _gemini_ev_cache["sig"] is not None and (time.time() - _gemini_ev_checked["ts"]) < GEMINI_EV_RECHECK_S:
         return _gemini_ev_cache["events"]
     sig_parts = []
-    for folder, _acct in AGY_CONV_DIRS:
+    file_sigs = {}
+    for folder, acct in AGY_CONV_DIRS:
         try:
             for name in sorted(os.listdir(folder)):
                 if not name.endswith(".db"):
@@ -2166,14 +2230,17 @@ def _gemini_events():
                 path = os.path.join(folder, name)
                 try:
                     st = os.stat(path)
-                    sig_parts.append((path, int(st.st_mtime), int(st.st_size)))
                 except OSError:
                     continue
+                w_mt = w_sz = 0
                 try:  # agy writes through SQLite WAL; the .db mtime lags until checkpoint (Neon M11)
                     wst = os.stat(path + "-wal")
-                    sig_parts.append((path + "-wal", wst.st_mtime_ns, int(wst.st_size)))
+                    w_mt, w_sz = wst.st_mtime_ns, int(wst.st_size)
                 except OSError:
                     pass
+                fsig = (st.st_mtime_ns, int(st.st_size), w_mt, w_sz)
+                sig_parts.append((path, fsig))
+                file_sigs[path] = (acct, name[:-3], fsig)
         except OSError:
             continue
     sig = tuple(sig_parts)
@@ -2185,11 +2252,11 @@ def _gemini_events():
             _gemini_ev_checked["ts"] = now
             return cache["events"]
     if _gemini_ev_cache["sig"] is not None:
-        # Files changed: refresh in the background, answer now with the last good events.
+        # Files changed: refresh only changed DBs in the background, answer now with last good events.
         if _gemini_ev_build_lock.acquire(blocking=False):
             def _bg():
                 try:
-                    _gemini_events_rebuild(sig, now)
+                    _gemini_events_rebuild(sig, now, file_sigs)
                 except Exception as e:
                     print("gemini events refresh error:", e, file=sys.stderr)
                 finally:
@@ -2201,44 +2268,49 @@ def _gemini_events():
         with _gemini_ev_lock:
             if _gemini_ev_cache["sig"] is not None and _gemini_ev_cache["sig"] == sig:
                 return _gemini_ev_cache["events"]
-        return _gemini_events_rebuild(sig, now)
+        return _gemini_events_rebuild(sig, now, file_sigs)
     finally:
         _gemini_ev_build_lock.release()
 
 
-def _gemini_events_rebuild(sig, now):
+def _gemini_events_rebuild(sig, now, file_sigs):
+    # Incremental per-DB cache: re-read only conversation DBs whose .db or -wal stat changed,
+    # and open each changed DB once (both gen_metadata and steps on the same connection).
     events = []
-    for folder, acct in AGY_CONV_DIRS:
-        try:
-            names = os.listdir(folder)
-        except OSError:
+    for stale in list(_gemini_db_cache.keys()):
+        if stale not in file_sigs:
+            del _gemini_db_cache[stale]
+    for dbp, (acct, conv_id, fsig) in file_sigs.items():
+        cached = _gemini_db_cache.get(dbp)
+        if cached is not None and cached[0] == fsig:
+            events.extend(cached[1])
             continue
-        for name in names:
-            if not name.endswith(".db"):
-                continue
-            dbp = os.path.join(folder, name)
-            conv_id = name[:-3]
-            model = _agy_model_from_db(dbp)
+        db_evs = []
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True, timeout=5)
             try:
-                con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True)
-                try:
-                    rows = con.execute("SELECT metadata FROM steps").fetchall()
-                finally:
-                    con.close()
-            except Exception:
+                model = _agy_model_from_con(con)
+                rows = con.execute("SELECT metadata FROM steps").fetchall()
+            finally:
+                con.close()
+        except Exception:
+            if cached is not None:
+                events.extend(cached[1])
+            continue
+        for (meta,) in rows:
+            if not meta:
                 continue
-            for (meta,) in rows:
-                if not meta:
-                    continue
-                ts, usage = _agy_usage_from_metadata(meta)
-                if not usage:
-                    continue
-                ev = dict(usage)
-                ev["ts"] = ts
-                ev["account"] = acct
-                ev["model"] = model or ""
-                ev["conv"] = conv_id
-                events.append(ev)
+            ts, usage = _agy_usage_from_metadata(meta)
+            if not usage:
+                continue
+            ev = dict(usage)
+            ev["ts"] = ts
+            ev["account"] = acct
+            ev["model"] = model or ""
+            ev["conv"] = conv_id
+            db_evs.append(ev)
+        _gemini_db_cache[dbp] = (fsig, db_evs)
+        events.extend(db_evs)
     with _gemini_ev_lock:
         _gemini_ev_cache["sig"] = sig
         _gemini_ev_cache["ts"] = now
@@ -2370,7 +2442,7 @@ def cloud_tokens_range(range_key="all", window=None):
 def _opencode_window_tokens(s_ms, e_ms, bucket):
     import sqlite3
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % OPENCODE_DB, uri=True)
+        con = sqlite3.connect("file:%s?mode=ro" % OPENCODE_DB, uri=True, timeout=10)
         try:
             rows = con.execute("SELECT json_extract(data,'$.model'),COALESCE(json_extract(data,'$.tokens.input'),0)+COALESCE(json_extract(data,'$.tokens.output'),0)+COALESCE(json_extract(data,'$.tokens.reasoning'),0) FROM session_message WHERE type='assistant' AND time_created>=? AND time_created<?", (s_ms, e_ms)).fetchall()
         finally:
@@ -3103,9 +3175,11 @@ rect.day:hover{{stroke:#e8ffe8;stroke-width:1.2}}
 <script>(function(){{
 var KEY='tad-range2';
 var HOFKEY='tad-hof-slot4';
+function lsGet(k){{ try{{ return localStorage.getItem(k); }}catch(e){{ return null; }} }}
+function lsSet(k,v){{ try{{ localStorage.setItem(k,v); }}catch(e){{}} }}
 var RANGES=['all','today','dod','mtd','weekly','monthly','yearly'];
 var q=new URLSearchParams(location.search).get('range');
-var active=(q&&RANGES.indexOf(q)>=0)?q:(localStorage.getItem(KEY)||'all');
+var active=(q&&RANGES.indexOf(q)>=0)?q:(lsGet(KEY)||'all');
 if(RANGES.indexOf(active)<0) active='all';
 function $(id){{return document.getElementById(id);}}
 function setDseg(el, text){{
@@ -3159,31 +3233,33 @@ setInterval(pollSpeed, 30000);
 function applyJobs(d){{ var el=$('spark-jobs'); if(!el||!d) return; if(d.panel!=null) el.innerHTML=d.panel; else if(d.html){{ var t=document.createElement('div'); t.innerHTML=d.html; var n=t.firstElementChild; if(n&&n.id==='spark-jobs') el.innerHTML=n.innerHTML; else el.innerHTML=d.html; }} }}
 function pollJobs(){{ fetch('/api/spark-jobs',{{cache:'no-store'}}).then(function(r){{return r.json();}}).then(applyJobs).catch(function(){{}}); }}
 var JOBSKEY='tad-jobs';
-var jobsOn=localStorage.getItem(JOBSKEY)==='1';
+var jobsOn=lsGet(JOBSKEY)==='1';
 function paintJobsView(){{ var b=$('jobs-tog'); if(b){{ b.classList.toggle('on', jobsOn); b.setAttribute('aria-pressed', jobsOn?'true':'false'); }} var hero=document.querySelector('.hero'); if(hero) hero.classList.toggle('jobs-on', jobsOn); }}
 paintJobsView();
-var jt=$('jobs-tog'); if(jt) jt.addEventListener('click', function(){{ jobsOn=!jobsOn; localStorage.setItem(JOBSKEY, jobsOn?'1':'0'); paintJobsView(); if(jobsOn) pollJobs(); }});
+var jt=$('jobs-tog'); if(jt) jt.addEventListener('click', function(){{ jobsOn=!jobsOn; lsSet(JOBSKEY, jobsOn?'1':'0'); paintJobsView(); if(jobsOn) pollJobs(); }});
 pollJobs();
 setInterval(pollJobs, 15000);
 var CKEY='tad-cloud';
-var cloudOn=localStorage.getItem(CKEY)==='1';
+var cloudOn=lsGet(CKEY)==='1';
 var curRange=active;
 function paintCloud(){{ var b=$('cloud-tog'); if(!b) return; b.classList.toggle('on', cloudOn); b.setAttribute('aria-pressed', cloudOn?'true':'false'); }}
 var loadSeq=0;
-function loadRange(range, save){{
-  curRange=range; pollSpeed();
-  var mySeq=++loadSeq;
-  fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''))
+function loadRange(range, save, retry){{
+  curRange=range;
+  if(!retry) pollSpeed();
+  var mySeq=retry ? loadSeq : ++loadSeq;
+  var n=retry||0;
+  fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''),{{cache:'no-store'}})
     .then(function(r){{ if(!r.ok) throw new Error('bad'); return r.json(); }})
-    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
-    .catch(function(e){{ console.warn('range fetch failed', e); }});
+    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) lsSet(KEY, d.range); }})
+    .catch(function(e){{ console.warn('range fetch failed', e); if(mySeq===loadSeq && n<2) setTimeout(function(){{ if(mySeq===loadSeq) loadRange(range, save, n+1); }}, 1500*(n+1)); }});
 }}
 document.querySelectorAll('.rtab[data-range]').forEach(function(b){{
   b.addEventListener('click', function(){{ var r=b.getAttribute('data-range'); if(r) loadRange(r, true); }});
 }});
 (function(){{ var b=$('cloud-tog'); if(!b) return; paintCloud();
-  b.addEventListener('click', function(){{ cloudOn=!cloudOn; localStorage.setItem(CKEY, cloudOn?'1':'0'); paintCloud(); loadRange(curRange, false); }}); }})();
-if(active!=='all' || cloudOn) loadRange(active, true); else localStorage.setItem(KEY,'all');
+  b.addEventListener('click', function(){{ cloudOn=!cloudOn; lsSet(CKEY, cloudOn?'1':'0'); paintCloud(); loadRange(curRange, false); }}); }})();
+if(active!=='all' || cloudOn) loadRange(active, true); else lsSet(KEY,'all');
 
 var slot=$('hof-slot4');
 var sel=$('hof-pick-sel');
@@ -3200,10 +3276,10 @@ if(slot && sel){{
     var nm=$('hof4-name'); if(nm) nm.textContent=m.name;
     setDseg($('hof4-tok'), m.tokens_fmt||fmt(m.tokens));
     var meta=$('hof4-meta'); if(meta) meta.textContent=(m.nreq_fmt||fmt(m.nreq))+' requests · '+Math.round(m.pct)+'% of total';
-    localStorage.setItem(HOFKEY, String(m.rank));
+    lsSet(HOFKEY, String(m.rank));
   }}
   sel.addEventListener('change', function(){{ applySlot4(sel.value); }});
-  var saved=localStorage.getItem(HOFKEY);
+  var saved=lsGet(HOFKEY);
   if(saved && extras.some(function(e){{ return String(e.rank)===String(saved); }})) applySlot4(saved);
   else if(extras.length) applySlot4(extras[0].rank);
 }}
@@ -3649,9 +3725,11 @@ document.addEventListener('keydown',function(e){{if(e.key==='Escape')closeTip();
 }})();</script>
 <script>(function(){{
 var KEY='tad-range2';
+function lsGet(k){{ try{{ return localStorage.getItem(k); }}catch(e){{ return null; }} }}
+function lsSet(k,v){{ try{{ localStorage.setItem(k,v); }}catch(e){{}} }}
 var RANGES=['all','today','dod','mtd','weekly','monthly','yearly'];
 var q=new URLSearchParams(location.search).get('range');
-var active=(q&&RANGES.indexOf(q)>=0)?q:(localStorage.getItem(KEY)||'all');
+var active=(q&&RANGES.indexOf(q)>=0)?q:(lsGet(KEY)||'all');
 if(RANGES.indexOf(active)<0) active='all';
 function $(id){{return document.getElementById(id);}}
 function setDseg(el, text){{
@@ -3671,7 +3749,7 @@ function applyHero(d){{
   setDseg($('body-out'), fmt(d.tout));
   setDseg($('body-nreq'), fmt(d.nreq));
   var bl=$('body-in'); if(bl&&bl.previousElementSibling){{ if(!bl.hasAttribute('data-lbl0')) bl.setAttribute('data-lbl0', bl.previousElementSibling.textContent); bl.previousElementSibling.textContent=cl ? bl.getAttribute('data-lbl0')+' + cloud' : bl.getAttribute('data-lbl0'); }}
-  document.querySelectorAll('.wl-row .wl').forEach(function(w){{ var t=w.textContent.trim(); if(t==='LOCAL ONLY'||t==='LOCAL + CLOUD') w.textContent=d.cloud?'LOCAL + CLOUD':'LOCAL ONLY'; }});
+  document.querySelectorAll('.wl-row .wl').forEach(function(w){{ var t=w.textContent.trim(); if(t==='LOCAL ONLY'||t==='LOCAL + CLOUD') w.textContent=d.cloud?'LOCAL + CLOUD':'LOCAL ONLY'; else if(t==='CLOUD') w.classList.toggle('on', !!d.cloud); }});
   var delta=$('range-delta');
   if(delta){{
     if(d.delta){{
@@ -3707,31 +3785,33 @@ setInterval(pollSpeed, 30000);
 function applyJobs(d){{ var el=$('spark-jobs'); if(!el||!d) return; if(d.panel!=null) el.innerHTML=d.panel; else if(d.html){{ var t=document.createElement('div'); t.innerHTML=d.html; var n=t.firstElementChild; if(n&&n.id==='spark-jobs') el.innerHTML=n.innerHTML; else el.innerHTML=d.html; }} }}
 function pollJobs(){{ fetch('/api/spark-jobs',{{cache:'no-store'}}).then(function(r){{return r.json();}}).then(applyJobs).catch(function(){{}}); }}
 var JOBSKEY='tad-jobs';
-var jobsOn=localStorage.getItem(JOBSKEY)==='1';
+var jobsOn=lsGet(JOBSKEY)==='1';
 function paintJobsView(){{ var b=$('jobs-tog'); if(b){{ b.classList.toggle('on', jobsOn); b.setAttribute('aria-pressed', jobsOn?'true':'false'); }} var hero=document.querySelector('.hero'); if(hero) hero.classList.toggle('jobs-on', jobsOn); }}
 paintJobsView();
-var jt=$('jobs-tog'); if(jt) jt.addEventListener('click', function(){{ jobsOn=!jobsOn; localStorage.setItem(JOBSKEY, jobsOn?'1':'0'); paintJobsView(); if(jobsOn) pollJobs(); }});
+var jt=$('jobs-tog'); if(jt) jt.addEventListener('click', function(){{ jobsOn=!jobsOn; lsSet(JOBSKEY, jobsOn?'1':'0'); paintJobsView(); if(jobsOn) pollJobs(); }});
 pollJobs();
 setInterval(pollJobs, 15000);
 var CKEY='tad-cloud';
-var cloudOn=localStorage.getItem(CKEY)==='1';
+var cloudOn=lsGet(CKEY)==='1';
 var curRange=active;
 function paintCloud(){{ var b=$('cloud-tog'); if(!b) return; b.classList.toggle('on', cloudOn); b.setAttribute('aria-pressed', cloudOn?'true':'false'); }}
 var loadSeq=0;
-function loadRange(range, save){{
-  curRange=range; pollSpeed();
-  var mySeq=++loadSeq;
-  fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''))
+function loadRange(range, save, retry){{
+  curRange=range;
+  if(!retry) pollSpeed();
+  var mySeq=retry ? loadSeq : ++loadSeq;
+  var n=retry||0;
+  fetch('/api/stats?range='+encodeURIComponent(range)+(cloudOn?'&cloud=1':''),{{cache:'no-store'}})
     .then(function(r){{ if(!r.ok) throw new Error('bad'); return r.json(); }})
-    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) localStorage.setItem(KEY, d.range); }})
-    .catch(function(e){{ console.warn('range fetch failed', e); }});
+    .then(function(d){{ if(mySeq!==loadSeq) return; applyHero(d); if(save!==false) lsSet(KEY, d.range); }})
+    .catch(function(e){{ console.warn('range fetch failed', e); if(mySeq===loadSeq && n<2) setTimeout(function(){{ if(mySeq===loadSeq) loadRange(range, save, n+1); }}, 1500*(n+1)); }});
 }}
 document.querySelectorAll('.rtab[data-range]').forEach(function(b){{
   b.addEventListener('click', function(){{ var r=b.getAttribute('data-range'); if(r) loadRange(r, true); }});
 }});
 (function(){{ var b=$('cloud-tog'); if(!b) return; paintCloud();
-  b.addEventListener('click', function(){{ cloudOn=!cloudOn; localStorage.setItem(CKEY, cloudOn?'1':'0'); paintCloud(); loadRange(curRange, false); }}); }})();
-if(active!=='all' || cloudOn) loadRange(active, true); else localStorage.setItem(KEY,'all');
+  b.addEventListener('click', function(){{ cloudOn=!cloudOn; lsSet(CKEY, cloudOn?'1':'0'); paintCloud(); loadRange(curRange, false); }}); }})();
+if(active!=='all' || cloudOn) loadRange(active, true); else lsSet(KEY,'all');
 {FIT_TEXT_JS}
 }})();</script>
 </body></html>"""
@@ -4779,10 +4859,10 @@ class Dash(http.server.BaseHTTPRequestHandler):
             else:
                 b = page().encode(); code = 200
         except Exception as e: b = ("error: %s" % e).encode(); code = 500
-        self.send_response(code); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        self.send_response(code); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
 
-class TS(ThreadingMixIn, http.server.HTTPServer): daemon_threads = True; allow_reuse_address = True
+class TS(ThreadingMixIn, http.server.HTTPServer): daemon_threads = True; allow_reuse_address = True; request_queue_size = 64
 
 if __name__ == "__main__":
     import argparse
@@ -4797,5 +4877,6 @@ if __name__ == "__main__":
         backfill(float(a.backfill) if a.backfill else None); sys.exit()
     threading.Thread(target=TS((DASH_BIND, DASH_PORT), Dash).serve_forever, daemon=True).start()
     threading.Thread(target=_cloud_snapshot_loop, name="cloud-snapshots", daemon=True).start()
+    threading.Thread(target=_gemini_events, name="gemini-prewarm", daemon=True).start()
     print(f"proxy {PROXY_BIND}:{PROXY_PORT} -> {UP_HOST}:{UP_PORT}; dashboard http://{DASH_BIND}:{DASH_PORT}", flush=True)
     TS((PROXY_BIND, PROXY_PORT), Proxy).serve_forever()
